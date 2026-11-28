@@ -237,7 +237,7 @@ jobs:
           do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=malachite
+          device.name1=
           device.name2=
           device.name3=
           device.name4=
