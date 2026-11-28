@@ -1,128 +1,108 @@
 
-name: Update Android GKI 5.10 Source
+name: Android GKI 5.10 - Source Sync
 
 on:
   workflow_dispatch:
+
   schedule:
-    - cron: "30 2 * * *"
+    - cron: "0 3 * * *"
 
 permissions:
   contents: write
 
-jobs:
-  update-source:
-    name: Sync Android12 GKI 5.10
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+concurrency:
+  group: gki-510-source-sync
+  cancel-in-progress: false
 
-    env:
-      SOURCE_REPO: https://android.googlesource.com/kernel/common
-      SOURCE_BRANCH: android12-5.10
-      TARGET_BRANCH: main
+jobs:
+  sync:
+    name: Sync Latest Android GKI 5.10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
 
     steps:
-      - name: Checkout target repository
+      - name: Checkout repository main
         uses: actions/checkout@v4
         with:
-          repository: yannnz34u-maker/linux-5.10-source
           ref: main
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+          persist-credentials: true
 
-      - name: Install required tools
+      - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y git rsync
 
-      - name: Clone latest Android GKI source
+      - name: Clone Android GKI source
         run: |
           set -e
+
+          SOURCE_URL="https://android.googlesource.com/kernel/common"
+          SOURCE_BRANCH="android12-5.10"
+
+          echo "Checking source branch..."
+
+          git ls-remote \
+            --heads "$SOURCE_URL" \
+            "$SOURCE_BRANCH"
+
+          echo "Cloning Android Common Kernel..."
 
           git clone \
             --depth=1 \
             --single-branch \
             --branch "$SOURCE_BRANCH" \
-            "$SOURCE_REPO" \
-            /tmp/android-gki
+            "$SOURCE_URL" \
+            /tmp/gki-source
 
-          echo "Source branch: $SOURCE_BRANCH"
           echo "Source commit:"
-          git -C /tmp/android-gki rev-parse HEAD
+          git -C /tmp/gki-source rev-parse HEAD
 
           echo "Source version:"
-          git -C /tmp/android-gki describe --tags --always
+          git -C /tmp/gki-source describe --tags --always
 
-      - name: Remove old source from main
+      - name: Replace old source in main
         run: |
           set -e
 
-          # Preserve this workflow before cleaning the repository.
-          mkdir -p /tmp/keep-workflow
+          echo "Removing old source files..."
 
-          cp \
-            .github/workflows/update-gki-source.yml \
-            /tmp/keep-workflow/update-gki-source.yml
-
-          # Delete all old files and folders,
-          # including hidden files, but keep .git.
-          find . \
-            -mindepth 1 \
-            -maxdepth 1 \
-            ! -name .git \
-            -exec rm -rf {} +
-
-          # Recreate the workflow directory.
-          mkdir -p .github/workflows
-
-      - name: Copy Android GKI source
-        run: |
-          set -e
-
-          # Copy the complete source tree.
-          # Do not copy the source repository's .git.
-          # Keep the target repository workflow.
           rsync -a \
+            --delete \
             --exclude='.git/' \
             --exclude='.github/' \
-            /tmp/android-gki/ \
+            /tmp/gki-source/ \
             ./
 
-          # Restore the workflow.
-          cp \
-            /tmp/keep-workflow/update-gki-source.yml \
-            .github/workflows/update-gki-source.yml
+          echo "Android GKI source copied."
 
       - name: Create source information
         run: |
           set -e
 
-          SOURCE_COMMIT="$(git -C /tmp/android-gki rev-parse HEAD)"
-          SOURCE_VERSION="$(git -C /tmp/android-gki describe --tags --always)"
-          SOURCE_DATE="$(git -C /tmp/android-gki log -1 --format=%cs)"
-
           cat > SOURCE_INFO.txt <<EOF
           Android Common Kernel
           Android GKI 5.10
 
-          Source repository:
+          Repository:
           https://android.googlesource.com/kernel/common
 
-          Source branch:
+          Branch:
           android12-5.10
 
-          Source version:
-          ${SOURCE_VERSION}
+          Commit:
+          $(git -C /tmp/gki-source rev-parse HEAD)
 
-          Source commit:
-          ${SOURCE_COMMIT}
+          Commit date:
+          $(git -C /tmp/gki-source log -1 --format=%cs)
 
-          Source commit date:
-          ${SOURCE_DATE}
+          Version:
+          $(git -C /tmp/gki-source describe --tags --always)
           EOF
 
           cat SOURCE_INFO.txt
 
-      - name: Commit and push to main
+      - name: Commit source
         run: |
           set -e
 
@@ -133,19 +113,20 @@ jobs:
           git add -A
 
           if git diff --cached --quiet; then
-            echo "No source changes detected."
+            echo "Source already up to date."
             exit 0
           fi
 
-          git commit -m "Sync latest Android GKI 5.10 source"
+          git commit -m "Update Android GKI 5.10 source"
 
-          git push origin "HEAD:${TARGET_BRANCH}"
-
-      - name: Show final source information
+      - name: Push source to main
         run: |
-          echo "===================================="
-          echo "Android GKI 5.10 source sync complete"
-          echo "Target repository: linux-5.10-source"
-          echo "Target branch: main"
-          echo "Source branch: android12-5.10"
-          echo "===================================="
+          set -e
+
+          git push origin HEAD:main
+
+      - name: Finished
+        run: |
+          echo "Android GKI 5.10 source sync completed."
+          echo "Repository: linux-5.10-source"
+          echo "Branch: main"
