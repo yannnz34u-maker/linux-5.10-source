@@ -3,17 +3,6 @@ name: Wowo-Quantum - Android 12 GKI 5.10
 
 on:
   workflow_dispatch:
-    inputs:
-      compiler:
-        description: "Select Clang toolchain"
-        type: choice
-        required: true
-        default: aosp-clang-r614150
-        options:
-          - google
-          - aosp-clang-r614150
-          - llvm-23.1.4
-          - neutron-06092026
 
 permissions:
   contents: read
@@ -35,14 +24,39 @@ jobs:
           repository: yannnz34u-maker/linux-5.10-source
           ref: main
           fetch-depth: 0
-          path: kernel
+
+      - name: Locate Kernel Source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "===== WORKSPACE ====="
+          pwd
+          ls -la
+
+          if [ -f "kernel-5.10-source/Makefile" ] && \
+             [ -d "kernel-5.10-source/arch/arm64" ]; then
+            KERNEL_DIR="kernel-5.10-source"
+          elif [ -f "Makefile" ] && [ -d "arch/arm64" ]; then
+            KERNEL_DIR="."
+          else
+            echo "::error::Kernel source directory not found"
+            echo "Expected kernel-5.10-source/Makefile or root Makefile"
+            find . -maxdepth 4 -name Makefile -print
+            exit 1
+          fi
+
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+          echo "Kernel source directory: $KERNEL_DIR"
 
       - name: Disable Automatic Git Kernel Suffix
         shell: bash
         run: |
           set -euo pipefail
-          cd kernel
+
+          cd "$KERNEL_DIR"
           : > .scmversion
+
           echo "===== SCM VERSION ====="
           ls -l .scmversion
 
@@ -50,29 +64,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd kernel
+
+          cd "$KERNEL_DIR"
 
           echo "===== REPOSITORY ====="
-          git remote -v
+          git remote -v || true
 
           echo "===== BRANCH ====="
-          git branch --show-current
+          git branch --show-current || true
 
           echo "===== COMMIT ====="
-          git log -1 --oneline
+          git log -1 --oneline || true
 
           echo "===== KERNEL VERSION ====="
           VERSION="$(make -s kernelversion)"
           echo "$VERSION"
 
-          if [[ "$VERSION" != 5.10.* ]]; then
-            echo "::error::Expected Android 12 kernel 5.10.x, found $VERSION"
+          if [[ "$VERSION" != "5.10" && "$VERSION" != 5.10.* ]]; then
+            echo "::error::Expected kernel 5.10.x, found $VERSION"
             exit 1
           fi
 
           test -f Makefile
           test -d arch/arm64
           test -d scripts
+          test -f scripts/config
 
           echo "Kernel source verified: $VERSION"
 
@@ -80,150 +96,61 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           sudo apt-get update
+
           sudo apt-get install -y \
             bc bison build-essential flex git curl wget \
             zip unzip jq libssl-dev libelf-dev libncurses-dev \
             python3 python3-pip pahole lz4 zstd \
             device-tree-compiler rsync ccache xz-utils
 
-      - name: Download Selected Clang Toolchain
+      - name: Download Official Android 12 Clang
         shell: bash
-        env:
-          SELECTED_COMPILER: ${{ inputs.compiler }}
         run: |
           set -euo pipefail
 
-          CLANG_DIR="$RUNNER_TEMP/clang-toolchain"
+          CLANG_DIR="$RUNNER_TEMP/android12-clang"
+          CLANG_ARCHIVE="$RUNNER_TEMP/clang-r416183b.tar.gz"
+
           mkdir -p "$CLANG_DIR"
 
-          case "$SELECTED_COMPILER" in
-            google)
-              echo "Selected: Google Android 14 Clang r487747c"
+          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz"
 
-              CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz"
+          echo "Downloading official Android 12 Clang r416183b"
 
-              curl -fL --retry 5 "$CLANG_URL" \
-                -o "$RUNNER_TEMP/google-clang.tar.gz"
+          curl -fL --retry 5 \
+            "$CLANG_URL" \
+            -o "$CLANG_ARCHIVE"
 
-              tar -xzf "$RUNNER_TEMP/google-clang.tar.gz" \
-                -C "$CLANG_DIR"
-              ;;
+          echo "===== ARCHIVE SIZE ====="
+          ls -lh "$CLANG_ARCHIVE"
 
-            aosp-clang-r614150)
-              echo "Selected: AOSP Clang r614150"
+          tar -xzf "$CLANG_ARCHIVE" \
+            -C "$CLANG_DIR"
 
-              AOSP_CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
-
-              curl -fL --retry 5 "$AOSP_CLANG_URL" \
-                -o "$RUNNER_TEMP/aosp-clang-r614150.tar.gz"
-
-              tar -xzf "$RUNNER_TEMP/aosp-clang-r614150.tar.gz" \
-                -C "$CLANG_DIR"
-              ;;
-
-            llvm-23.1.4)
-              echo "Selected: Official LLVM/Clang 23.1.4"
-
-              LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-Linux-X64.tar.xz"
-
-              curl -fL --retry 5 "$LLVM_URL" \
-                -o "$RUNNER_TEMP/llvm-23.1.4.tar.xz"
-
-              tar -xJf "$RUNNER_TEMP/llvm-23.1.4.tar.xz" \
-                -C "$CLANG_DIR"
-              ;;
-
-            neutron-06092026)
-              echo "Selected: Neutron Clang build 06092026"
-
-              API_URL="https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/tags/06092026"
-
-              curl -fL --retry 5 \
-                -H "Accept: application/vnd.github+json" \
-                "$API_URL" \
-                -o "$RUNNER_TEMP/neutron-release.json"
-
-              ASSET_NAME="$(jq -r '
-                [.assets[]
-                 | select(.size > 10000000)
-                 | select(.name | test("\\.(tar\\.xz|tar\\.gz|tar\\.zst|tgz|txz|zip)$"; "i"))
-                 | select(.name | test("source"; "i") | not)]
-                | sort_by(.size)
-                | last
-                | .name // empty
-              ' "$RUNNER_TEMP/neutron-release.json")"
-
-              ASSET_URL="$(jq -r --arg name "$ASSET_NAME" '
-                .assets[]
-                | select(.name == $name)
-                | .browser_download_url
-              ' "$RUNNER_TEMP/neutron-release.json")"
-
-              if [ -z "$ASSET_NAME" ] || [ -z "$ASSET_URL" ]; then
-                echo "::error::Could not identify Neutron compiler archive in release 06092026"
-
-                jq -r '.assets[] | [.name, .size, .browser_download_url] | @tsv' \
-                  "$RUNNER_TEMP/neutron-release.json"
-
-                exit 1
-              fi
-
-              echo "Neutron asset: $ASSET_NAME"
-
-              curl -fL --retry 5 "$ASSET_URL" \
-                -o "$RUNNER_TEMP/neutron-toolchain"
-
-              case "$ASSET_NAME" in
-                *.tar.xz|*.txz)
-                  tar -xJf "$RUNNER_TEMP/neutron-toolchain" \
-                    -C "$CLANG_DIR"
-                  ;;
-                *.tar.gz|*.tgz)
-                  tar -xzf "$RUNNER_TEMP/neutron-toolchain" \
-                    -C "$CLANG_DIR"
-                  ;;
-                *.tar.zst)
-                  tar --zstd -xf "$RUNNER_TEMP/neutron-toolchain" \
-                    -C "$CLANG_DIR"
-                  ;;
-                *.zip)
-                  unzip -q "$RUNNER_TEMP/neutron-toolchain" \
-                    -d "$CLANG_DIR"
-                  ;;
-                *)
-                  echo "::error::Unsupported Neutron archive format: $ASSET_NAME"
-                  exit 1
-                  ;;
-              esac
-              ;;
-
-            *)
-              echo "::error::Unknown compiler selection: $SELECTED_COMPILER"
-              exit 1
-              ;;
-          esac
+          echo "===== FIND CLANG ====="
 
           CLANG_PATH="$(find "$CLANG_DIR" \
             \( -type f -o -type l \) \
             -name clang -print -quit)"
 
           if [ -z "$CLANG_PATH" ]; then
-            echo "::error::clang executable not found"
-            find "$CLANG_DIR" -maxdepth 5 -name 'clang*' -print | head -50
+            echo "::error::Official Clang executable not found"
+            find "$CLANG_DIR" -maxdepth 5 -name 'clang*' -print
             exit 1
           fi
 
           CLANG_BIN="$(dirname "$CLANG_PATH")"
 
           if [ ! -x "$CLANG_BIN/clang" ]; then
-            echo "::error::clang is not executable"
+            echo "::error::Clang is not executable"
             exit 1
           fi
 
           for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy; do
             if [ ! -x "$CLANG_BIN/$tool" ]; then
-              echo "::error::Required tool missing: $CLANG_BIN/$tool"
+              echo "::error::Required LLVM tool missing: $CLANG_BIN/$tool"
               exit 1
             fi
           done
@@ -232,30 +159,34 @@ jobs:
           echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
           echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
 
-      - name: Verify Selected Clang
+      - name: Verify Official Clang
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "===== CLANG ====="
+          echo "===== CLANG VERSION ====="
           clang --version
 
-          echo "===== LLD ====="
+          echo "===== LLD VERSION ====="
           ld.lld --version
 
           echo "===== LLVM AR ====="
           llvm-ar --version
 
+          echo "===== LLVM OBJCOPY ====="
           llvm-objcopy --version
 
       - name: Configure GKI Defconfig
         shell: bash
         run: |
           set -euo pipefail
-          cd kernel
+
+          cd "$KERNEL_DIR"
 
           rm -f localversion localversion.*
           : > .scmversion
+
+          echo "===== GKI DEFCONFIG ====="
 
           make O=out \
             ARCH=arm64 \
@@ -299,9 +230,10 @@ jobs:
 
           EXPECTED_RELEASE="${VERSION}-Wowo-Quantum"
 
+          echo "Kernel version: $VERSION"
           echo "Kernel release: $RELEASE"
 
-          if [[ "$VERSION" != 5.10.* ]]; then
+          if [[ "$VERSION" != "5.10" && "$VERSION" != 5.10.* ]]; then
             echo "::error::Expected kernel 5.10.x, found $VERSION"
             exit 1
           fi
@@ -315,8 +247,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd kernel
+
+          cd "$KERNEL_DIR"
           : > .scmversion
+
+          echo "===== BUILD KERNEL ====="
 
           make -j"$(nproc)" \
             O=out \
@@ -349,7 +284,7 @@ jobs:
 
           echo "Kernel release: $RELEASE"
 
-          if [[ "$VERSION" != 5.10.* ]]; then
+          if [[ "$VERSION" != "5.10" && "$VERSION" != 5.10.* ]]; then
             echo "::error::Expected kernel 5.10.x, found $VERSION"
             exit 1
           fi
@@ -372,9 +307,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p release
 
-          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
+          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" \
+            AnyKernel3/Image
 
           cat > AnyKernel3/anykernel.sh <<'AK3EOF'
           properties() { '
@@ -433,6 +370,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           cd AnyKernel3
 
           zip -r9 \
@@ -448,7 +386,7 @@ jobs:
         with:
           name: Wowo-Quantum-Android12-GKI-5.10
           path: |
-            kernel/out/arch/arm64/boot/Image
-            kernel/out/vmlinux
+            ${{ env.KERNEL_DIR }}/out/arch/arm64/boot/Image
+            ${{ env.KERNEL_DIR }}/out/vmlinux
             release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip
           retention-days: 14
