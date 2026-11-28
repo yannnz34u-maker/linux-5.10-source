@@ -15,10 +15,22 @@ jobs:
     env:
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
-      # Clang 18 lebih ketat di kernel 5.10 -> jangan jadikan warning sebagai error.
+
+      # AOSP Clang resmi (prebuilt) -> ganti versi di sini kalau perlu
+      # Urutan turun kalau kernel 5.10 error dengan clang terlalu baru:
+      # r614150 (terbaru) > r596125 > r547379 (Android 16) > r522817 > r510928
+      CLANG_VERSION: r614150
+      CLANG_BRANCHES: >-
+        main-kernel-build-2026
+        main-kernel-build-2025
+        main-kernel-build-2024
+        mirror-goog-main-llvm-toolchain-source
+        master
+
+      # Clang baru jauh lebih ketat di kernel 5.10 -> jangan jadikan warning sebagai error.
       # Sengaja lewat env (bukan MAKE_FLAGS) karena $MAKE_FLAGS di-expand tanpa quote
       # sehingga nilai berspasi akan pecah jadi beberapa argumen.
-      KCFLAGS: -Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-implicit-function-declaration
+      KCFLAGS: -Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-function-pointer-types
       # Semua `make` pakai flag yang SAMA (config bergantung pada env ini)
       MAKE_FLAGS: >-
         O=out
@@ -107,27 +119,33 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Download Clang 18 (AOSP r510928 - PGO + BOLT + LTO)
+      - name: Download AOSP Clang (resmi, versi terbaru)
         shell: bash
         run: |
           set -euo pipefail
 
-          CLANG_DIR="$RUNNER_TEMP/clang18"
-          CLANG_ARCHIVE="$RUNNER_TEMP/clang-r510928.tar.gz"
+          CLANG_DIR="$RUNNER_TEMP/aosp-clang"
+          CLANG_ARCHIVE="$RUNNER_TEMP/clang-${CLANG_VERSION}.tar.gz"
+          BASE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads"
           mkdir -p "$CLANG_DIR"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-build-2024/clang-r510928.tar.gz"
-
           ok=0
-          for i in 1 2 3 4 5; do
-            echo "Download attempt $i"
-            if curl -fL --retry 3 --retry-all-errors --connect-timeout 30 \
-                 "$CLANG_URL" -o "$CLANG_ARCHIVE" \
-               && tar -tzf "$CLANG_ARCHIVE" >/dev/null 2>&1; then
-              ok=1
-              break
-            fi
-            sleep $((i * 10))
+          for branch in $CLANG_BRANCHES; do
+            CLANG_URL="$BASE_URL/$branch/clang-${CLANG_VERSION}.tar.gz"
+
+            for i in 1 2 3; do
+              echo "Branch: $branch | clang-${CLANG_VERSION} | attempt $i"
+
+              if curl -fL --connect-timeout 30 --max-time 1800 \
+                   "$CLANG_URL" -o "$CLANG_ARCHIVE" \
+                 && tar -tzf "$CLANG_ARCHIVE" >/dev/null 2>&1; then
+                ok=1
+                echo "Berhasil dari branch: $branch"
+                break 2
+              fi
+
+              sleep $((i * 5))
+            done
           done
 
           if [ "$ok" = "1" ]; then
@@ -142,7 +160,7 @@ jobs:
             fi
             CLANG_BIN="$(dirname "$CLANG_PATH")"
           else
-            echo "::warning::AOSP clang r510928 gagal diunduh, fallback ke clang-18 dari apt (Ubuntu 24.04)"
+            echo "::warning::AOSP clang-${CLANG_VERSION} gagal diunduh dari semua branch, fallback ke clang-18 dari apt (Ubuntu 24.04)"
             sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
             CLANG_BIN="/usr/lib/llvm-18/bin"
           fi
@@ -162,13 +180,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          which clang
           clang --version
           ld.lld --version
           llvm-ar --version | head -3
 
-          if ! clang --version | head -1 | grep -q 'clang version 18'; then
-            echo "::error::Toolchain bukan Clang 18"
-            exit 1
+          echo "CLANG_BIN=$CLANG_BIN"
+
+          if [[ "$CLANG_BIN" == /usr/lib/llvm-18/* ]]; then
+            echo "::warning::Build memakai clang-18 Ubuntu (fallback), bukan AOSP clang-${CLANG_VERSION}"
+          else
+            echo "Toolchain: AOSP clang-${CLANG_VERSION}"
           fi
 
       - name: Configure GKI Defconfig
