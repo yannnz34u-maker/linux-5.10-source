@@ -1,132 +1,183 @@
 
-name: Android GKI 5.10 - Source Sync
+name: Wowo-Quantum - Android 12 GKI 5.10
 
 on:
   workflow_dispatch:
-
-  schedule:
-    - cron: "0 3 * * *"
+    inputs:
+      bore_patch_url:
+        description: "Direct URL patch BORE yang sudah di-port untuk kernel 5.10"
+        type: string
+        required: true
 
 permissions:
-  contents: write
-
-concurrency:
-  group: gki-510-source-sync
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  sync:
-    name: Sync Latest Android GKI 5.10
+  build:
+    name: Wowo-Quantum GKI 5.10 + BORE
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
+
+    env:
+      KBUILD_BUILD_USER: userbuild 
+      KBUILD_BUILD_HOST: yannz34u
+      LOCALVERSION: "-wowo-quantum"
+      ARCH: arm64
+      SUBARCH: arm64
 
     steps:
-      - name: Checkout repository main
+      - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 1
-          persist-credentials: true
 
-      - name: Install tools
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git rsync
+          sudo apt-get install -y \
+            bc bison build-essential \
+            flex git curl wget \
+            libssl-dev libelf-dev \
+            libncurses-dev \
+            python3 python3-pip \
+            rsync unzip zip \
+            pahole cpio
 
-      - name: Clone Android GKI source
+      - name: Get latest AOSP Clang
         run: |
           set -e
 
-          SOURCE_URL="https://android.googlesource.com/kernel/common"
-          SOURCE_BRANCH="android12-5.10"
+          git clone --depth=1 --filter=blob:none \
+            --branch main \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            toolchain
 
-          echo "Checking source branch..."
+          cd toolchain
 
-          git ls-remote \
-            --heads "$SOURCE_URL" \
-            "$SOURCE_BRANCH"
+          CLANG_DIR="$(git ls-tree --name-only HEAD \
+            | grep '^clang-r' \
+            | sort -V \
+            | tail -n 1)"
 
-          echo "Cloning Android Common Kernel..."
-
-          git clone \
-            --depth=1 \
-            --single-branch \
-            --branch "$SOURCE_BRANCH" \
-            "$SOURCE_URL" \
-            /tmp/gki-source
-
-          echo "Source commit:"
-          git -C /tmp/gki-source rev-parse HEAD
-
-          echo "Source version:"
-          git -C /tmp/gki-source describe --tags --always
-
-      - name: Replace old source in main
-        run: |
-          set -e
-
-          echo "Removing old source files..."
-
-          rsync -a \
-            --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
-            /tmp/gki-source/ \
-            ./
-
-          echo "Android GKI source copied."
-
-      - name: Create source information
-        run: |
-          set -e
-
-          cat > SOURCE_INFO.txt <<EOF
-          Android Common Kernel
-          Android GKI 5.10
-
-          Repository:
-          https://android.googlesource.com/kernel/common
-
-          Branch:
-          android12-5.10
-
-          Commit:
-          $(git -C /tmp/gki-source rev-parse HEAD)
-
-          Commit date:
-          $(git -C /tmp/gki-source log -1 --format=%cs)
-
-          Version:
-          $(git -C /tmp/gki-source describe --tags --always)
-          EOF
-
-          cat SOURCE_INFO.txt
-
-      - name: Commit source
-        run: |
-          set -e
-
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A
-
-          if git diff --cached --quiet; then
-            echo "Source already up to date."
-            exit 0
+          if [ -z "$CLANG_DIR" ]; then
+            echo "ERROR: AOSP Clang directory not found"
+            exit 1
           fi
 
-          git commit -m "Update Android GKI 5.10 source"
+          echo "Selected AOSP Clang: $CLANG_DIR"
 
-      - name: Push source to main
+          git sparse-checkout init --cone
+          git sparse-checkout set "$CLANG_DIR"
+          git checkout
+
+          echo "$GITHUB_WORKSPACE/toolchain/$CLANG_DIR/bin" \
+            >> "$GITHUB_PATH"
+
+          echo "CLANG_DIR=$GITHUB_WORKSPACE/toolchain/$CLANG_DIR" \
+            >> "$GITHUB_ENV"
+
+      - name: Check Clang
+        run: |
+          clang --version
+          ld.lld --version
+
+      - name: Download BORE 5.10 patch
+        env:
+          BORE_PATCH_URL: ${{ inputs.bore_patch_url }}
         run: |
           set -e
 
-          git push origin HEAD:main
+          if [ -z "$BORE_PATCH_URL" ]; then
+            echo "ERROR: BORE 5.10 patch URL is required"
+            exit 1
+          fi
 
-      - name: Finished
+          curl -fL "$BORE_PATCH_URL" -o bore-5.10.patch
+
+          if ! grep -q '^diff --git ' bore-5.10.patch; then
+            echo "ERROR: URL did not return a valid git patch"
+            exit 1
+          fi
+
+      - name: Apply BORE patch
         run: |
-          echo "Android GKI 5.10 source sync completed."
-          echo "Repository: linux-5.10-source"
-          echo "Branch: main"
+          set -e
+
+          git apply --check bore-5.10.patch
+          git apply bore-5.10.patch
+
+          echo "BORE patch applied successfully"
+
+      - name: Configure kernel
+        run: |
+          set -e
+
+          make O=out gki_defconfig
+
+          scripts/config --file out/.config \
+            --enable SCHED_BORE
+
+          scripts/config --file out/.config \
+            --enable BORE
+
+          make O=out olddefconfig
+
+          grep -E 'CONFIG_(SCHED_BORE|BORE)=' out/.config \
+            || true
+
+      - name: Build kernel
+        run: |
+          set -e
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            Image
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            modules
+
+      - name: Prepare AnyKernel3
+        run: |
+          set -e
+
+          git clone --depth=1 \
+            https://github.com/osm0sis/AnyKernel3 \
+            AnyKernel3
+
+          cp out/arch/arm64/boot/Image \
+            AnyKernel3/
+
+          if [ -d out/lib/modules ]; then
+            mkdir -p AnyKernel3/modules
+            cp -r out/lib/modules/* \
+              AnyKernel3/modules/
+          fi
+
+          sed -i \
+            's/### KERNEL NAME ###/Wowo-Quantum/' \
+            AnyKernel3/anykernel.sh || true
+
+          cd AnyKernel3
+          zip -r9 "../Wowo-Quantum-GKI-5.10-BORE.zip" .
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wowo-Quantum-GKI-5.10-BORE
+          path: |
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/Image.lz4
+            Wowo-Quantum-GKI-5.10-BORE.zip
+          if-no-files-found: warn
+          compression-level: 9
