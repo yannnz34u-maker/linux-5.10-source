@@ -15,6 +15,10 @@ jobs:
     env:
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
+      # Clang 18 lebih ketat di kernel 5.10 -> jangan jadikan warning sebagai error.
+      # Sengaja lewat env (bukan MAKE_FLAGS) karena $MAKE_FLAGS di-expand tanpa quote
+      # sehingga nilai berspasi akan pecah jadi beberapa argumen.
+      KCFLAGS: -Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-implicit-function-declaration
       # Semua `make` pakai flag yang SAMA (config bergantung pada env ini)
       MAKE_FLAGS: >-
         O=out
@@ -103,16 +107,16 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Download Android 12 Clang (r416183b)
+      - name: Download Clang 18 (AOSP r510928 - PGO + BOLT + LTO)
         shell: bash
         run: |
           set -euo pipefail
 
-          CLANG_DIR="$RUNNER_TEMP/android12-clang"
-          CLANG_ARCHIVE="$RUNNER_TEMP/clang-r416183b.tar.gz"
+          CLANG_DIR="$RUNNER_TEMP/clang18"
+          CLANG_ARCHIVE="$RUNNER_TEMP/clang-r510928.tar.gz"
           mkdir -p "$CLANG_DIR"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz"
+          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-build-2024/clang-r510928.tar.gz"
 
           ok=0
           for i in 1 2 3 4 5; do
@@ -129,22 +133,21 @@ jobs:
           if [ "$ok" = "1" ]; then
             ls -lh "$CLANG_ARCHIVE"
             tar -xzf "$CLANG_ARCHIVE" -C "$CLANG_DIR"
+
+            CLANG_PATH="$(find "$CLANG_DIR" \( -type f -o -type l \) -name clang -print -quit)"
+            if [ -z "$CLANG_PATH" ]; then
+              echo "::error::Clang executable not found"
+              find "$CLANG_DIR" -maxdepth 4 -name 'clang*' -print
+              exit 1
+            fi
+            CLANG_BIN="$(dirname "$CLANG_PATH")"
           else
-            echo "::warning::AOSP clang gagal diunduh, fallback ke Proton Clang"
-            rm -rf "$CLANG_DIR"
-            git clone --depth=1 https://github.com/kdrag0n/proton-clang "$CLANG_DIR"
+            echo "::warning::AOSP clang r510928 gagal diunduh, fallback ke clang-18 dari apt (Ubuntu 24.04)"
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
+            CLANG_BIN="/usr/lib/llvm-18/bin"
           fi
 
-          CLANG_PATH="$(find "$CLANG_DIR" \( -type f -o -type l \) -name clang -print -quit)"
-          if [ -z "$CLANG_PATH" ]; then
-            echo "::error::Clang executable not found"
-            find "$CLANG_DIR" -maxdepth 4 -name 'clang*' -print
-            exit 1
-          fi
-
-          CLANG_BIN="$(dirname "$CLANG_PATH")"
-
-          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-objdump; do
+          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-objdump llvm-readelf; do
             if [ ! -x "$CLANG_BIN/$tool" ]; then
               echo "::error::Required LLVM tool missing: $CLANG_BIN/$tool"
               ls "$CLANG_BIN" | head -50
@@ -162,6 +165,11 @@ jobs:
           clang --version
           ld.lld --version
           llvm-ar --version | head -3
+
+          if ! clang --version | head -1 | grep -q 'clang version 18'; then
+            echo "::error::Toolchain bukan Clang 18"
+            exit 1
+          fi
 
       - name: Configure GKI Defconfig
         shell: bash
