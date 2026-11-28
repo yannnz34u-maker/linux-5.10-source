@@ -318,56 +318,43 @@ static int clk_aic32x4_div_set_rate(struct clk_hw *hw, unsigned long rate,
 	struct clk_aic32x4 *div = to_clk_aic32x4(hw);
 	u8 divisor;
 
-	if (!rate)
-		return -EINVAL;
-
 	divisor = DIV_ROUND_UP(parent_rate, rate);
-	if (divisor > AIC32X4_DIV_MAX)
+	if (divisor > 128)
 		return -EINVAL;
 
 	return regmap_update_bits(div->regmap, div->reg,
 				AIC32X4_DIV_MASK, divisor);
 }
 
-static int clk_aic32x4_div_determine_rate(struct clk_hw *hw,
-					  struct clk_rate_request *req)
+static long clk_aic32x4_div_round_rate(struct clk_hw *hw, unsigned long rate,
+				unsigned long *parent_rate)
 {
 	unsigned long divisor;
 
-	if (!req->rate)
+	divisor = DIV_ROUND_UP(*parent_rate, rate);
+	if (divisor > 128)
 		return -EINVAL;
 
-	divisor = DIV_ROUND_UP(req->best_parent_rate, req->rate);
-	if (!divisor || divisor > AIC32X4_DIV_MAX)
-		return -EINVAL;
-
-	req->rate = DIV_ROUND_UP(req->best_parent_rate, divisor);
-	return 0;
+	return DIV_ROUND_UP(*parent_rate, divisor);
 }
 
 static unsigned long clk_aic32x4_div_recalc_rate(struct clk_hw *hw,
 						unsigned long parent_rate)
 {
 	struct clk_aic32x4 *div = to_clk_aic32x4(hw);
+
 	unsigned int val;
-	int err;
 
-	err = regmap_read(div->regmap, div->reg, &val);
-	if (err)
-		return 0;
+	regmap_read(div->regmap, div->reg, &val);
 
-	val &= AIC32X4_DIV_MASK;
-	if (!val)
-		val = AIC32X4_DIV_MAX;
-
-	return DIV_ROUND_UP(parent_rate, val);
+	return DIV_ROUND_UP(parent_rate, val & AIC32X4_DIV_MASK);
 }
 
 static const struct clk_ops aic32x4_div_ops = {
 	.prepare = clk_aic32x4_div_prepare,
 	.unprepare = clk_aic32x4_div_unprepare,
 	.set_rate = clk_aic32x4_div_set_rate,
-	.determine_rate = clk_aic32x4_div_determine_rate,
+	.round_rate = clk_aic32x4_div_round_rate,
 	.recalc_rate = clk_aic32x4_div_recalc_rate,
 };
 
@@ -395,7 +382,7 @@ static const struct clk_ops aic32x4_bdiv_ops = {
 	.set_parent = clk_aic32x4_bdiv_set_parent,
 	.get_parent = clk_aic32x4_bdiv_get_parent,
 	.set_rate = clk_aic32x4_div_set_rate,
-	.determine_rate = clk_aic32x4_div_determine_rate,
+	.round_rate = clk_aic32x4_div_round_rate,
 	.recalc_rate = clk_aic32x4_div_recalc_rate,
 };
 

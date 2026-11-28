@@ -12,7 +12,6 @@
 #include <linux/ratelimit.h>
 #include <linux/bits.h>
 #include <linux/ktime.h>
-#include <linux/overflow.h>
 
 #include "super.h"
 #include "mds_client.h"
@@ -102,7 +101,6 @@ static int parse_reply_info_in(void **p, void *end,
 			       u64 features)
 {
 	int err = 0;
-	size_t splits_len;
 	u8 struct_v = 0;
 
 	if (features == (u64)-1) {
@@ -121,11 +119,9 @@ static int parse_reply_info_in(void **p, void *end,
 
 	ceph_decode_need(p, end, sizeof(struct ceph_mds_reply_inode), bad);
 	info->in = *p;
-	splits_len = size_mul(sizeof(*info->in->fragtree.splits),
-			      le32_to_cpu(info->in->fragtree.nsplits));
-	*p += sizeof(struct ceph_mds_reply_inode);
-	ceph_decode_need(p, end, splits_len, bad);
-	*p += splits_len;
+	*p += sizeof(struct ceph_mds_reply_inode) +
+		sizeof(*info->in->fragtree.splits) *
+		le32_to_cpu(info->in->fragtree.nsplits);
 
 	ceph_decode_32_safe(p, end, info->symlink_len, bad);
 	ceph_decode_need(p, end, info->symlink_len, bad);
@@ -359,8 +355,10 @@ static int parse_reply_info_readdir(void **p, void *end,
 		goto done;
 
 	BUG_ON(!info->dir_entries);
-	if (num > info->dir_buf_size / sizeof(*info->dir_entries)) {
+	if ((unsigned long)(info->dir_entries + num) >
+	    (unsigned long)info->dir_entries + info->dir_buf_size) {
 		pr_err("dir contents are larger than expected\n");
+		WARN_ON(1);
 		goto bad;
 	}
 
@@ -1435,10 +1433,8 @@ __open_export_target_session(struct ceph_mds_client *mdsc, int target)
 	if (session->s_state == CEPH_MDS_SESSION_NEW ||
 	    session->s_state == CEPH_MDS_SESSION_CLOSING) {
 		ret = __open_session(mdsc, session);
-		if (ret) {
-			ceph_put_mds_session(session);
+		if (ret)
 			return ERR_PTR(ret);
-		}
 	}
 
 	return session;
@@ -3053,14 +3049,6 @@ static int ceph_mdsc_wait_request(struct ceph_mds_client *mdsc,
 	/* only abort if we didn't race with a real reply */
 	if (test_bit(CEPH_MDS_R_GOT_RESULT, &req->r_req_flags)) {
 		err = le32_to_cpu(req->r_reply_info.head->result);
-		if (err > 0 || err < -MAX_ERRNO) {
-			/*
-			 * The result is server-controlled.  Values outside
-			 * the errno range are turned into bogus pointers by
-			 * the ERR_PTR() users among the callers.
-			 */
-			err = -EIO;
-		}
 	} else if (err < 0) {
 		dout("aborted request %lld with %d\n", req->r_tid, err);
 

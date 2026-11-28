@@ -309,22 +309,22 @@ int parse_optarg_string(char *s)
 	int i;
 	char *endptr;
 
-	if (strcmp(s, "default") == 0)
+	if (!strncmp(s, "default", 7))
 		return OPTARG_NORMAL;
 
-	if (strcmp(s, "normal") == 0)
+	if (!strncmp(s, "normal", 6))
 		return OPTARG_NORMAL;
 
-	if (strcmp(s, "power") == 0)
+	if (!strncmp(s, "power", 9))
 		return OPTARG_POWER;
 
-	if (strcmp(s, "balance-power") == 0)
+	if (!strncmp(s, "balance-power", 17))
 		return OPTARG_BALANCE_POWER;
 
-	if (strcmp(s, "balance-performance") == 0)
+	if (!strncmp(s, "balance-performance", 19))
 		return OPTARG_BALANCE_PERFORMANCE;
 
-	if (strcmp(s, "performance") == 0)
+	if (!strncmp(s, "performance", 11))
 		return OPTARG_PERFORMANCE;
 
 	i = strtol(s, &endptr, 0);
@@ -658,11 +658,7 @@ void err_on_hypervisor(void)
 
 	flags = strstr(buffer, "flags");
 	rewind(cpuinfo);
-	if (fseek(cpuinfo, flags - buffer, SEEK_SET) != 0) {
-		fclose(cpuinfo);
-		free(buffer);
-		err(1, "Failed to seek in /proc/cpuinfo");
-	}
+	fseek(cpuinfo, flags - buffer, SEEK_SET);
 	if (!fgets(buffer, 4096, cpuinfo)) {
 		fclose(cpuinfo);
 		free(buffer);

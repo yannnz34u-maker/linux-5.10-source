@@ -27,6 +27,10 @@
 #include <linux/uaccess.h>
 
 #include "internal.h"
+#ifndef __GENKSYMS__
+#include <trace/hooks/syscall_check.h>
+#include <trace/hooks/mm.h>
+#endif
 
 /**
  * kfree_const - conditionally free memory
@@ -386,6 +390,7 @@ unsigned long arch_mmap_rnd(void)
 
 	return rnd << PAGE_SHIFT;
 }
+EXPORT_SYMBOL_GPL(arch_mmap_rnd);
 
 static int mmap_is_legacy(struct rlimit *rlim_stack)
 {
@@ -543,6 +548,7 @@ unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
 		if (populate)
 			mm_populate(ret, populate);
 	}
+	trace_android_vh_check_mmap_file(file, prot, flag, ret);
 	return ret;
 }
 
@@ -582,6 +588,7 @@ void *kvmalloc_node(size_t size, gfp_t flags, int node)
 {
 	gfp_t kmalloc_flags = flags;
 	void *ret;
+	bool use_vmalloc = false;
 
 	/*
 	 * vmalloc uses GFP_KERNEL for some internal allocations (e.g page tables)
@@ -589,6 +596,10 @@ void *kvmalloc_node(size_t size, gfp_t flags, int node)
 	 */
 	if ((flags & GFP_KERNEL) != GFP_KERNEL)
 		return kmalloc_node(size, flags, node);
+
+	trace_android_vh_kvmalloc_node_use_vmalloc(size, &kmalloc_flags, &use_vmalloc);
+	if (use_vmalloc)
+		goto use_vmalloc_node;
 
 	/*
 	 * We want to attempt a large physically contiguous block first because
@@ -619,6 +630,7 @@ void *kvmalloc_node(size_t size, gfp_t flags, int node)
 		return NULL;
 	}
 
+use_vmalloc_node:
 	return __vmalloc_node(size, 1, flags, node,
 			__builtin_return_address(0));
 }
@@ -766,19 +778,6 @@ bool page_mapped(struct page *page)
 }
 EXPORT_SYMBOL(page_mapped);
 
-/**
- * page_anon_vma - Get a page's raw anon_vma pointer.
- * @page: The page.
- *
- * The returned pointer may be stale for an unmapped page. The caller
- * must ensure the anon_vma stays alive before dereferencing it. A page
- * reference or lock alone is insufficient; use page_get_anon_vma() when
- * the anon_vma's lifetime is not otherwise protected. Note that
- * page_get_anon_vma() is only useful for pages that are still mapped.
- *
- * Return: The raw anon_vma pointer for an anonymous, non-KSM page, or
- * %NULL otherwise.
- */
 struct anon_vma *page_anon_vma(struct page *page)
 {
 	unsigned long mapping;

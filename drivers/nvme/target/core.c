@@ -367,13 +367,11 @@ void nvmet_disable_port(struct nvmet_port *port)
 
 	lockdep_assert_held(&nvmet_config_sem);
 
-	if (!port->enabled)
-		return;
-
-	ops = port->tr_ops;
 	port->enabled = false;
-	ops->remove_port(port);
 	port->tr_ops = NULL;
+
+	ops = nvmet_transports[port->disc_addr.trtype];
+	ops->remove_port(port);
 	module_put(ops->owner);
 }
 
@@ -1029,7 +1027,7 @@ static int nvmet_req_alloc_p2pmem_sgls(struct pci_dev *p2p_dev,
 
 	return 0;
 out_free_sg:
-	pci_p2pmem_free_sgl(p2p_dev, req->sg);
+	pci_p2pmem_free_sgl(req->p2p_dev, req->sg);
 out_err:
 	return -ENOMEM;
 }
@@ -1063,7 +1061,7 @@ int nvmet_req_alloc_sgls(struct nvmet_req *req)
 
 	return 0;
 out_free:
-	nvmet_req_free_sgls(req);
+	sgl_free(req->sg);
 out:
 	return -ENOMEM;
 }
@@ -1327,11 +1325,6 @@ u16 nvmet_alloc_ctrl(const char *subsysnqn, const char *hostnqn,
 	int ret;
 	u16 status;
 
-	if (kato > NVMET_MAX_KATO * MSEC_PER_SEC) {
-		req->error_loc = offsetof(struct nvmf_connect_command, kato);
-		return NVME_SC_KA_TIMEOUT_INVALID | NVME_SC_DNR;
-	}
-
 	status = NVME_SC_CONNECT_INVALID_PARAM | NVME_SC_DNR;
 	subsys = nvmet_find_get_subsys(req->port, subsysnqn);
 	if (!subsys) {
@@ -1408,7 +1401,7 @@ u16 nvmet_alloc_ctrl(const char *subsysnqn, const char *hostnqn,
 		kato = NVMET_DISC_KATO_MS;
 
 	/* keep-alive timeout in seconds */
-	ctrl->kato = DIV_ROUND_UP_ULL(kato, MSEC_PER_SEC);
+	ctrl->kato = DIV_ROUND_UP(kato, 1000);
 
 	ctrl->err_counter = 0;
 	spin_lock_init(&ctrl->error_lock);
@@ -1623,3 +1616,4 @@ module_init(nvmet_init);
 module_exit(nvmet_exit);
 
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);

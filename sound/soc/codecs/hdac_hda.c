@@ -46,8 +46,9 @@ static int hdac_hda_dai_hw_params(struct snd_pcm_substream *substream,
 				  struct snd_soc_dai *dai);
 static int hdac_hda_dai_hw_free(struct snd_pcm_substream *substream,
 				struct snd_soc_dai *dai);
-static int hdac_hda_dai_set_stream(struct snd_soc_dai *dai, void *stream,
-				   int direction);
+static int hdac_hda_dai_set_tdm_slot(struct snd_soc_dai *dai,
+				     unsigned int tx_mask, unsigned int rx_mask,
+				     int slots, int slot_width);
 static struct hda_pcm *snd_soc_find_pcm_from_dai(struct hdac_hda_priv *hda_pvt,
 						 struct snd_soc_dai *dai);
 
@@ -57,7 +58,7 @@ static const struct snd_soc_dai_ops hdac_hda_dai_ops = {
 	.prepare = hdac_hda_dai_prepare,
 	.hw_params = hdac_hda_dai_hw_params,
 	.hw_free = hdac_hda_dai_hw_free,
-	.set_stream = hdac_hda_dai_set_stream,
+	.set_tdm_slot = hdac_hda_dai_set_tdm_slot,
 };
 
 static struct snd_soc_dai_driver hdac_hda_dais[] = {
@@ -179,22 +180,21 @@ static struct snd_soc_dai_driver hdac_hda_dais[] = {
 
 };
 
-static int hdac_hda_dai_set_stream(struct snd_soc_dai *dai,
-				   void *stream, int direction)
+static int hdac_hda_dai_set_tdm_slot(struct snd_soc_dai *dai,
+				     unsigned int tx_mask, unsigned int rx_mask,
+				     int slots, int slot_width)
 {
 	struct snd_soc_component *component = dai->component;
 	struct hdac_hda_priv *hda_pvt;
 	struct hdac_hda_pcm *pcm;
-	struct hdac_stream *hstream;
-
-	if (!stream)
-		return -EINVAL;
 
 	hda_pvt = snd_soc_component_get_drvdata(component);
 	pcm = &hda_pvt->pcm[dai->id];
-	hstream = (struct hdac_stream *)stream;
 
-	pcm->stream_tag[direction] = hstream->stream_tag;
+	if (tx_mask)
+		pcm->stream_tag[SNDRV_PCM_STREAM_PLAYBACK] = tx_mask;
+	else
+		pcm->stream_tag[SNDRV_PCM_STREAM_CAPTURE] = rx_mask;
 
 	return 0;
 }
@@ -481,9 +481,6 @@ static int hdac_hda_codec_probe(struct snd_soc_component *component)
 		snd_hdac_display_power(hdev->bus,
 				       HDA_CODEC_IDX_CONTROLLER, false);
 
-	/* The codec is in D0, the status is RPM_SUSPENDED after a previous unbind */
-	pm_runtime_set_active(&hdev->dev);
-
 	/* match for forbid call in snd_hda_codec_device_new() */
 	pm_runtime_allow(&hdev->dev);
 
@@ -523,13 +520,6 @@ static void hdac_hda_codec_remove(struct snd_soc_component *component)
 		return;
 	}
 
-	/*
-	 * Resume the codec to have its link reference (dropped below) and
-	 * codec_powered bit in the same state as after the probe.
-	 */
-	pm_runtime_get_sync(&hdev->dev);
-
-	/* prevent runtime PM callbacks while the link and the codec are torn down */
 	pm_runtime_disable(&hdev->dev);
 	snd_hdac_ext_bus_link_put(hdev->bus, hlink);
 
@@ -537,12 +527,6 @@ static void hdac_hda_codec_remove(struct snd_soc_component *component)
 		codec->patch_ops.free(codec);
 
 	snd_hda_codec_cleanup_for_unbind(codec);
-
-	/* Balances the disable above, cleanup_for_unbind keeps runtime PM disabled */
-	pm_runtime_enable(&hdev->dev);
-	pm_runtime_put_noidle(&hdev->dev);
-	/* The codec is cleaned up, system suspend must skip it from now on */
-	pm_runtime_set_suspended(&hdev->dev);
 }
 
 static const struct snd_soc_dapm_route hdac_hda_dapm_routes[] = {

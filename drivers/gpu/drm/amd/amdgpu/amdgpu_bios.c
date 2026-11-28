@@ -29,7 +29,6 @@
 #include "amdgpu.h"
 #include "atom.h"
 
-#include <linux/device.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/acpi.h>
@@ -266,14 +265,8 @@ static int amdgpu_atrm_call(acpi_handle atrm_handle, uint8_t *bios,
 	}
 
 	obj = (union acpi_object *)buffer.pointer;
-	if (!obj || obj->type != ACPI_TYPE_BUFFER) {
-		DRM_ERROR("ATRM returned an invalid object\n");
-		kfree(buffer.pointer);
-		return -EINVAL;
-	}
-
-	len = min_t(size_t, obj->buffer.length, len);
-	memcpy(bios+offset, obj->buffer.pointer, len);
+	memcpy(bios+offset, obj->buffer.pointer, obj->buffer.length);
+	len = obj->buffer.length;
 	kfree(buffer.pointer);
 	return len;
 }
@@ -290,10 +283,6 @@ static bool amdgpu_atrm_get_bios(struct amdgpu_device *adev)
 
 	/* ATRM is for the discrete card only */
 	if (adev->flags & AMD_IS_APU)
-		return false;
-
-	/* ATRM is for on-platform devices only */
-	if (dev_is_removable(&adev->pdev->dev))
 		return false;
 
 	while ((pdev = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, pdev)) != NULL) {

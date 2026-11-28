@@ -953,8 +953,7 @@ static void dispatch_bio_list(struct bio_list *tmp)
 		submit_bio_noacct(bio);
 }
 
-static int cmp_stripe(void *priv, const struct list_head *a,
-		      const struct list_head *b)
+static int cmp_stripe(void *priv, struct list_head *a, struct list_head *b)
 {
 	const struct r5pending_data *da = list_entry(a,
 				struct r5pending_data, sibling);
@@ -2582,7 +2581,6 @@ static int resize_stripes(struct r5conf *conf, int newsize)
 		} else {
 			kfree(conf->disks);
 			conf->disks = ndisks;
-			conf->disks_cnt = newsize;
 		}
 	} else
 		err = -ENOMEM;
@@ -2653,37 +2651,6 @@ static int drop_one_stripe(struct r5conf *conf)
 
 static void shrink_stripes(struct r5conf *conf)
 {
-	struct list_head temp[NR_STRIPE_HASH_LOCKS];
-	int i;
-
-	/*
-	 * grow_one_stripe() parks new stripes on released_stripes when
-	 * mddev->thread is already set. Takeover leaves the previous
-	 * personality's thread there, so raid5d never moves them to
-	 * inactive_list. Drain them before the cache is destroyed.
-	 * slab_cache is assigned only after device_lock and the hash
-	 * lists exist; earlier abort paths have nothing to drain.
-	 */
-	if (conf->slab_cache) {
-		for (i = 0; i < NR_STRIPE_HASH_LOCKS; i++)
-			INIT_LIST_HEAD(&temp[i]);
-
-		spin_lock_irq(&conf->device_lock);
-		release_stripe_list(conf, temp);
-		spin_unlock_irq(&conf->device_lock);
-
-		for (i = 0; i < NR_STRIPE_HASH_LOCKS; i++) {
-			if (list_empty(&temp[i]))
-				continue;
-			spin_lock_irq(conf->hash_locks + i);
-			if (list_empty(conf->inactive_list + i))
-				atomic_dec(&conf->empty_inactive_list_nr);
-			list_splice_tail_init(&temp[i],
-					      conf->inactive_list + i);
-			spin_unlock_irq(conf->hash_locks + i);
-		}
-	}
-
 	while (conf->max_nr_stripes &&
 	       drop_one_stripe(conf))
 		;
@@ -7109,8 +7076,7 @@ static void raid5_free_percpu(struct r5conf *conf)
 	if (!conf->percpu)
 		return;
 
-	if (!hlist_unhashed_lockless(&conf->node))
-		cpuhp_state_remove_instance(CPUHP_MD_RAID5_PREPARE, &conf->node);
+	cpuhp_state_remove_instance(CPUHP_MD_RAID5_PREPARE, &conf->node);
 	free_percpu(conf->percpu);
 }
 
@@ -7124,7 +7090,7 @@ static void free_conf(struct r5conf *conf)
 	free_thread_groups(conf);
 	shrink_stripes(conf);
 	raid5_free_percpu(conf);
-	for (i = 0; i < conf->disks_cnt; i++)
+	for (i = 0; i < conf->pool_size; i++)
 		if (conf->disks[i].extra_page)
 			put_page(conf->disks[i].extra_page);
 	kfree(conf->disks);
@@ -7244,7 +7210,6 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	if (conf == NULL)
 		goto abort;
 
-	conf->mddev = mddev;
 #if PAGE_SIZE != DEFAULT_STRIPE_SIZE
 	conf->stripe_size = DEFAULT_STRIPE_SIZE;
 	conf->stripe_shift = ilog2(DEFAULT_STRIPE_SIZE) - 9;
@@ -7307,7 +7272,7 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 
 	if (!conf->disks)
 		goto abort;
-	conf->disks_cnt = max_disks;
+
 	for (i = 0; i < max_disks; i++) {
 		conf->disks[i].extra_page = alloc_page(GFP_KERNEL);
 		if (!conf->disks[i].extra_page)
@@ -7317,6 +7282,7 @@ static struct r5conf *setup_conf(struct mddev *mddev)
 	ret = bioset_init(&conf->bio_split, BIO_POOL_SIZE, 0, 0);
 	if (ret)
 		goto abort;
+	conf->mddev = mddev;
 
 	if ((conf->stripe_hashtbl = kzalloc(PAGE_SIZE, GFP_KERNEL)) == NULL)
 		goto abort;
@@ -7609,17 +7575,11 @@ static int raid5_run(struct mddev *mddev)
 		}
 		pr_debug("md/raid:%s: reshape will continue\n", mdname(mddev));
 		/* OK, we should be able to continue; */
-	} else if (mddev->level != mddev->new_level ||
-		   mddev->layout != mddev->new_layout ||
-		   mddev->chunk_sectors != mddev->new_chunk_sectors ||
-		   mddev->delta_disks != 0) {
-		/* No reshape is in progress, but the array describes one.
-		 * The superblock validators do not cross-check these against
-		 * reshape_position, so this is reachable from disk.
-		 */
-		pr_warn("md/raid:%s: inconsistent reshape state - aborting.\n",
-			mdname(mddev));
-		return -EINVAL;
+	} else {
+		BUG_ON(mddev->level != mddev->new_level);
+		BUG_ON(mddev->layout != mddev->new_layout);
+		BUG_ON(mddev->chunk_sectors != mddev->new_chunk_sectors);
+		BUG_ON(mddev->delta_disks != 0);
 	}
 
 	if (test_bit(MD_HAS_JOURNAL, &mddev->flags) &&
@@ -8167,8 +8127,6 @@ static int check_reshape(struct mddev *mddev)
 		return 0; /* nothing to do */
 	if (has_failed(conf))
 		return -EINVAL;
-	if (!mddev->new_chunk_sectors)
-		return -EINVAL;
 	if (mddev->delta_disks < 0 && mddev->reshape_position == MaxSector) {
 		/* We might be able to shrink, but the devices must
 		 * be made bigger first.
@@ -8210,9 +8168,6 @@ static int raid5_start_reshape(struct mddev *mddev)
 
 	if (test_bit(MD_RECOVERY_RUNNING, &mddev->recovery))
 		return -EBUSY;
-
-	if (!mddev->new_chunk_sectors)
-		return -EINVAL;
 
 	if (!check_stripe_cache(mddev))
 		return -ENOSPC;

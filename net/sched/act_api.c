@@ -93,6 +93,11 @@ struct tcf_chain *tcf_action_set_ctrlact(struct tc_action *a, int action,
 }
 EXPORT_SYMBOL(tcf_action_set_ctrlact);
 
+/* XXX: For standalone actions, we don't need a RCU grace period either, because
+ * actions are always connected to filters and filters are already destroyed in
+ * RCU callbacks, so after a RCU grace period actions are already disconnected
+ * from filters. Readers later can not find us.
+ */
 static void free_tcf(struct tc_action *p)
 {
 	struct tcf_chain *chain = rcu_dereference_protected(p->goto_chain, 1);
@@ -105,7 +110,7 @@ static void free_tcf(struct tc_action *p)
 	if (chain)
 		tcf_chain_put_by_act(chain);
 
-	kfree_rcu(p, tcfa_rcu);
+	kfree(p);
 }
 
 static void tcf_action_cleanup(struct tc_action *p)
@@ -121,10 +126,9 @@ static int __tcf_action_put(struct tc_action *p, bool bind)
 {
 	struct tcf_idrinfo *idrinfo = p->idrinfo;
 
-	mutex_lock(&idrinfo->lock);
-	if (bind)
-		atomic_dec(&p->tcfa_bindcnt);
-	if (refcount_dec_and_test(&p->tcfa_refcnt)) {
+	if (refcount_dec_and_mutex_lock(&p->tcfa_refcnt, &idrinfo->lock)) {
+		if (bind)
+			atomic_dec(&p->tcfa_bindcnt);
 		idr_remove(&idrinfo->action_idr, p->tcfa_index);
 		mutex_unlock(&idrinfo->lock);
 
@@ -132,7 +136,9 @@ static int __tcf_action_put(struct tc_action *p, bool bind)
 		return 1;
 	}
 
-	mutex_unlock(&idrinfo->lock);
+	if (bind)
+		atomic_dec(&p->tcfa_bindcnt);
+
 	return 0;
 }
 
@@ -758,14 +764,19 @@ EXPORT_SYMBOL(tcf_action_exec);
 
 int tcf_action_destroy(struct tc_action *actions[], int bind)
 {
+	const struct tc_action_ops *ops;
 	struct tc_action *a;
 	int ret = 0, i;
 
 	for (i = 0; i < TCA_ACT_MAX_PRIO && actions[i]; i++) {
 		a = actions[i];
 		actions[i] = NULL;
-		/* Drop our reference even if the action is still bound to a filter. */
-		ret = tcf_idr_release(a, bind);
+		ops = a->ops;
+		ret = __tcf_idr_release(a, bind, true);
+		if (ret == ACT_P_DELETED)
+			module_put(ops->owner);
+		else if (ret < 0)
+			return ret;
 	}
 	return ret;
 }
@@ -1445,7 +1456,7 @@ static int
 tca_action_gd(struct net *net, struct nlattr *nla, struct nlmsghdr *n,
 	      u32 portid, int event, struct netlink_ext_ack *extack)
 {
-	int i, j, ret;
+	int i, ret;
 	struct nlattr *tb[TCA_ACT_MAX_PRIO + 1];
 	struct tc_action *act;
 	size_t attr_size = 0;
@@ -1470,25 +1481,6 @@ tca_action_gd(struct net *net, struct nlattr *nla, struct nlmsghdr *n,
 			ret = PTR_ERR(act);
 			goto err;
 		}
-
-		/* A delete consumes two references per slot (tcf_action_put()
-		 * and tcf_idr_delete_index()) but each entry takes one, so a
-		 * repeated action would hit zero mid-walk.  GET balances its
-		 * own references and keeps accepting duplicates.
-		 */
-		if (event == RTM_DELACTION) {
-			for (j = 0; j < i - 1; j++) {
-				if (actions[j] != act)
-					continue;
-
-				tcf_action_put(act);
-				NL_SET_ERR_MSG(extack,
-					       "Duplicate TC action in a delete batch");
-				ret = -EINVAL;
-				goto err;
-			}
-		}
-
 		attr_size += tcf_action_fill_size(act);
 		actions[i - 1] = act;
 	}

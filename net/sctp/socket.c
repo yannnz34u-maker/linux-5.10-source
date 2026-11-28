@@ -74,8 +74,7 @@ static int sctp_wait_for_sndbuf(struct sctp_association *asoc,
 				struct sctp_transport *transport,
 				long *timeo_p, size_t msg_len);
 static int sctp_wait_for_packet(struct sock *sk, int *err, long *timeo_p);
-static int sctp_wait_for_connect(struct sctp_association *,
-				 struct sctp_transport *, long *timeo_p);
+static int sctp_wait_for_connect(struct sctp_association *, long *timeo_p);
 static int sctp_wait_for_accept(struct sock *sk, long timeo);
 static void sctp_wait_for_close(struct sock *sk, long timeo);
 static void sctp_destruct_sock(struct sock *sk);
@@ -146,32 +145,7 @@ static inline void sctp_set_owner_w(struct sctp_chunk *chunk)
 
 static void sctp_clear_owner_w(struct sctp_chunk *chunk)
 {
-	/* Keep the shkey alive until the new owner takes its reference. */
-	if (chunk->shkey)
-		sctp_auth_shkey_hold(chunk->shkey);
 	skb_orphan(chunk->skb);
-}
-
-static void sctp_set_owner_w_migrate(struct sctp_chunk *chunk)
-{
-	struct sctp_shared_key *shkey = chunk->shkey;
-
-	if (chunk->msg)
-		sctp_set_owner_w(chunk);
-	else
-		sctp_control_set_owner_w(chunk);
-
-	if (shkey)
-		sctp_auth_shkey_release(shkey);
-}
-
-static void sctp_process_tx_chunk(struct sctp_association *asoc,
-				  struct sctp_chunk *chunk, bool clear,
-				  void (*cb)(struct sctp_chunk *))
-{
-	if ((clear && asoc->base.sk == chunk->skb->sk) ||
-	    (!clear && asoc->base.sk != chunk->skb->sk))
-		cb(chunk);
 }
 
 #define traverse_and_process()	\
@@ -179,14 +153,17 @@ do {				\
 	msg = chunk->msg;	\
 	if (msg == prev_msg)	\
 		continue;	\
-	list_for_each_entry(c, &msg->chunks, frag_list)	\
-		sctp_process_tx_chunk(asoc, c, clear, cb);	\
+	list_for_each_entry(c, &msg->chunks, frag_list) {	\
+		if ((clear && asoc->base.sk == c->skb->sk) ||	\
+		    (!clear && asoc->base.sk != c->skb->sk))	\
+			cb(c);	\
+	}			\
 	prev_msg = msg;		\
 } while (0)
 
-static void sctp_for_each_tx_chunk(struct sctp_association *asoc,
-				   bool clear,
-				   void (*cb)(struct sctp_chunk *))
+static void sctp_for_each_tx_datachunk(struct sctp_association *asoc,
+				       bool clear,
+				       void (*cb)(struct sctp_chunk *))
 
 {
 	struct sctp_datamsg *msg, *prev_msg = NULL;
@@ -209,21 +186,6 @@ static void sctp_for_each_tx_chunk(struct sctp_association *asoc,
 
 	list_for_each_entry(chunk, &q->out_chunk_list, list)
 		traverse_and_process();
-
-	list_for_each_entry(chunk, &q->control_chunk_list, list)
-		sctp_process_tx_chunk(asoc, chunk, clear, cb);
-
-	list_for_each_entry(chunk, &asoc->asconf_ack_list, transmitted_list)
-		sctp_process_tx_chunk(asoc, chunk, clear, cb);
-
-	list_for_each_entry(chunk, &asoc->addip_chunk_list, list)
-		sctp_process_tx_chunk(asoc, chunk, clear, cb);
-
-	if (asoc->strreset_chunk)
-		sctp_process_tx_chunk(asoc, asoc->strreset_chunk, clear, cb);
-
-	if (asoc->addip_last_asconf)
-		sctp_process_tx_chunk(asoc, asoc->addip_last_asconf, clear, cb);
 }
 
 static void sctp_for_each_rx_skb(struct sctp_association *asoc, struct sock *sk,
@@ -449,6 +411,9 @@ static int sctp_do_bind(struct sock *sk, union sctp_addr *addr, int len)
 			return -EINVAL;
 		}
 	}
+
+	if (snum && inet_is_local_unbindable_port(net, snum))
+		return -EPERM;
 
 	if (snum && inet_port_requires_bind_service(net, snum) &&
 	    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
@@ -1118,6 +1083,8 @@ static int sctp_connect_new_asoc(struct sctp_endpoint *ep,
 		if (sctp_autobind(sk))
 			return -EAGAIN;
 	} else {
+		if (inet_is_local_unbindable_port(net, ep->base.bind_addr.port))
+			return -EPERM;
 		if (inet_port_requires_bind_service(net, ep->base.bind_addr.port) &&
 		    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
 			return -EACCES;
@@ -1280,7 +1247,7 @@ static int __sctp_connect(struct sock *sk, struct sockaddr *kaddrs,
 		*assoc_id = asoc->assoc_id;
 
 	timeo = sock_sndtimeo(sk, flags & O_NONBLOCK);
-	return sctp_wait_for_connect(asoc, NULL, &timeo);
+	return sctp_wait_for_connect(asoc, &timeo);
 
 out_free:
 	pr_debug("%s: took out_free path with asoc:%p kaddrs:%p err:%d\n",
@@ -1823,18 +1790,6 @@ static int sctp_sendmsg_check_sflags(struct sctp_association *asoc,
 	return 1;
 }
 
-static int sctp_sendmsg_check_stream(struct sctp_association *asoc,
-				     struct sctp_sndrcvinfo *sinfo)
-{
-	if (unlikely(sinfo->sinfo_stream >= asoc->stream.outcnt))
-		return -EINVAL;
-
-	if (unlikely(!SCTP_SO(&asoc->stream, sinfo->sinfo_stream)->ext))
-		return sctp_stream_init_ext(&asoc->stream, sinfo->sinfo_stream);
-
-	return 0;
-}
-
 static int sctp_sendmsg_to_asoc(struct sctp_association *asoc,
 				struct msghdr *msg, size_t msg_len,
 				struct sctp_transport *transport,
@@ -1849,9 +1804,16 @@ static int sctp_sendmsg_to_asoc(struct sctp_association *asoc,
 	long timeo;
 	int err;
 
-	err = sctp_sendmsg_check_stream(asoc, sinfo);
-	if (err)
+	if (sinfo->sinfo_stream >= asoc->stream.outcnt) {
+		err = -EINVAL;
 		goto err;
+	}
+
+	if (unlikely(!SCTP_SO(&asoc->stream, sinfo->sinfo_stream)->ext)) {
+		err = sctp_stream_init_ext(&asoc->stream, sinfo->sinfo_stream);
+		if (err)
+			goto err;
+	}
 
 	if (sp->disable_fragments && msg_len > asoc->frag_point) {
 		err = -EMSGSIZE;
@@ -1875,9 +1837,10 @@ static int sctp_sendmsg_to_asoc(struct sctp_association *asoc,
 		err = sctp_wait_for_sndbuf(asoc, transport, &timeo, msg_len);
 		if (err)
 			goto err;
-		err = sctp_sendmsg_check_stream(asoc, sinfo);
-		if (err)
+		if (unlikely(sinfo->sinfo_stream >= asoc->stream.outcnt)) {
+			err = -EINVAL;
 			goto err;
+		}
 	}
 
 	if (sctp_state(asoc, CLOSED)) {
@@ -1887,12 +1850,7 @@ static int sctp_sendmsg_to_asoc(struct sctp_association *asoc,
 
 		if (asoc->ep->intl_enable) {
 			timeo = sock_sndtimeo(sk, 0);
-			err = sctp_wait_for_connect(asoc, transport, &timeo);
-			if (err || sk->sk_shutdown & RCV_SHUTDOWN) {
-				err = -ESRCH;
-				goto err;
-			}
-			err = sctp_sendmsg_check_stream(asoc, sinfo);
+			err = sctp_wait_for_connect(asoc, &timeo);
 			if (err) {
 				err = -ESRCH;
 				goto err;
@@ -1930,7 +1888,7 @@ static int sctp_sendmsg_to_asoc(struct sctp_association *asoc,
 
 	if (unlikely(wait_connect)) {
 		timeo = sock_sndtimeo(sk, msg->msg_flags & MSG_DONTWAIT);
-		sctp_wait_for_connect(asoc, NULL, &timeo);
+		sctp_wait_for_connect(asoc, &timeo);
 	}
 
 	err = msg_len;
@@ -7452,7 +7410,11 @@ static int sctp_getsockopt_pr_streamstatus(struct sock *sk, int len,
 		/* Not allocated yet, means all stats are 0 */
 		params.sprstat_abandoned_unsent = 0;
 		params.sprstat_abandoned_sent = 0;
-	} else if (policy == SCTP_PR_SCTP_ALL) {
+		retval = 0;
+		goto out;
+	}
+
+	if (policy == SCTP_PR_SCTP_ALL) {
 		params.sprstat_abandoned_unsent = 0;
 		params.sprstat_abandoned_sent = 0;
 		for (policy = 0; policy <= SCTP_PR_INDEX(MAX); policy++) {
@@ -8115,22 +8077,6 @@ static int sctp_getsockopt(struct sock *sk, int level, int optname,
 
 	release_sock(sk);
 	return retval;
-}
-
-static bool sctp_bpf_bypass_getsockopt(int level, int optname)
-{
-	if (level == SOL_SCTP) {
-		switch (optname) {
-		case SCTP_SOCKOPT_PEELOFF:
-		case SCTP_SOCKOPT_PEELOFF_FLAGS:
-		case SCTP_SOCKOPT_CONNECTX3:
-			return true;
-		default:
-			return false;
-		}
-	}
-
-	return false;
 }
 
 static int sctp_hash(struct sock *sk)
@@ -9157,9 +9103,7 @@ static bool sctp_writeable(const struct sock *sk)
 /* Wait for an association to go into ESTABLISHED state. If timeout is 0,
  * returns immediately with EINPROGRESS.
  */
-static int sctp_wait_for_connect(struct sctp_association *asoc,
-				 struct sctp_transport *transport,
-				 long *timeo_p)
+static int sctp_wait_for_connect(struct sctp_association *asoc, long *timeo_p)
 {
 	struct sock *sk = asoc->base.sk;
 	int err = 0;
@@ -9168,16 +9112,12 @@ static int sctp_wait_for_connect(struct sctp_association *asoc,
 
 	pr_debug("%s: asoc:%p, timeo:%ld\n", __func__, asoc, *timeo_p);
 
-	/* Hold references while the socket lock is dropped. */
-	if (transport)
-		sctp_transport_hold(transport);
+	/* Increment the association's refcnt.  */
 	sctp_association_hold(asoc);
 
 	for (;;) {
 		prepare_to_wait_exclusive(&asoc->wait, &wait,
 					  TASK_INTERRUPTIBLE);
-		if (transport && transport->dead)
-			goto do_transport_dead;
 		if (!*timeo_p)
 			goto do_nonblock;
 		if (sk->sk_shutdown & RCV_SHUTDOWN)
@@ -9206,8 +9146,7 @@ static int sctp_wait_for_connect(struct sctp_association *asoc,
 out:
 	finish_wait(&asoc->wait, &wait);
 
-	if (transport)
-		sctp_transport_put(transport);
+	/* Release the association's refcnt.  */
 	sctp_association_put(asoc);
 
 	return err;
@@ -9225,10 +9164,6 @@ do_interrupted:
 
 do_nonblock:
 	err = -EINPROGRESS;
-	goto out;
-
-do_transport_dead:
-	err = -EAGAIN;
 	goto out;
 }
 
@@ -9497,9 +9432,9 @@ static int sctp_sock_migrate(struct sock *oldsk, struct sock *newsk,
 	 * paths won't try to lock it and then oldsk.
 	 */
 	lock_sock_nested(newsk, SINGLE_DEPTH_NESTING);
-	sctp_for_each_tx_chunk(assoc, true, sctp_clear_owner_w);
+	sctp_for_each_tx_datachunk(assoc, true, sctp_clear_owner_w);
 	sctp_assoc_migrate(assoc, newsk);
-	sctp_for_each_tx_chunk(assoc, false, sctp_set_owner_w_migrate);
+	sctp_for_each_tx_datachunk(assoc, false, sctp_set_owner_w);
 
 	/* If the association on the newsk is already closed before accept()
 	 * is called, set RCV_SHUTDOWN flag.
@@ -9530,7 +9465,6 @@ struct proto sctp_prot = {
 	.shutdown    =	sctp_shutdown,
 	.setsockopt  =	sctp_setsockopt,
 	.getsockopt  =	sctp_getsockopt,
-	.bpf_bypass_getsockopt	= sctp_bpf_bypass_getsockopt,
 	.sendmsg     =	sctp_sendmsg,
 	.recvmsg     =	sctp_recvmsg,
 	.bind        =	sctp_bind,
@@ -9583,7 +9517,6 @@ struct proto sctpv6_prot = {
 	.shutdown	= sctp_shutdown,
 	.setsockopt	= sctp_setsockopt,
 	.getsockopt	= sctp_getsockopt,
-	.bpf_bypass_getsockopt	= sctp_bpf_bypass_getsockopt,
 	.sendmsg	= sctp_sendmsg,
 	.recvmsg	= sctp_recvmsg,
 	.bind		= sctp_bind,

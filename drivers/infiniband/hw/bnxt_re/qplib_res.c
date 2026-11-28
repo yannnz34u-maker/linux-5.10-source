@@ -45,7 +45,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/if_vlan.h>
 #include <linux/vmalloc.h>
-#include <linux/bitops.h>
 #include <rdma/ib_verbs.h>
 #include <rdma/iter.h>
 
@@ -713,9 +712,9 @@ static int bnxt_qplib_alloc_pd_tbl(struct bnxt_qplib_res *res,
 {
 	u32 bytes;
 
-	bytes = BITS_TO_LONGS(max) * sizeof(unsigned long);
+	bytes = max >> 3;
 	if (!bytes)
-		bytes = sizeof(unsigned long);
+		bytes = 1;
 	pdt->tbl = kmalloc(bytes, GFP_KERNEL);
 	if (!pdt->tbl)
 		return -ENOMEM;
@@ -820,9 +819,9 @@ static int bnxt_qplib_alloc_dpi_tbl(struct bnxt_qplib_res     *res,
 	if (!dpit->app_tbl)
 		goto unmap_io;
 
-	bytes = BITS_TO_LONGS(dpit->max) * sizeof(unsigned long);
+	bytes = dpit->max >> 3;
 	if (!bytes)
-		bytes = sizeof(unsigned long);
+		bytes = 1;
 
 	dpit->tbl = kmalloc(bytes, GFP_KERNEL);
 	if (!dpit->tbl) {

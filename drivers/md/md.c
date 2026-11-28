@@ -1246,7 +1246,7 @@ static int super_90_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor
 		goto abort;
 	}
 
-	if (sb->raid_disks <= 0 || sb->raid_disks > MD_SB_DISKS)
+	if (sb->raid_disks <= 0)
 		goto abort;
 
 	if (md_csum_fold(calc_sb_csum(sb)) != md_csum_fold(sb->sb_csum)) {
@@ -1782,11 +1782,8 @@ static int super_1_load(struct md_rdev *rdev, struct md_rdev *refdev, int minor_
 			if (badblocks_set(&rdev->badblocks, sector, count, 1))
 				return -EINVAL;
 		}
-	} else if (sb->bblog_offset != 0) {
-		if (le16_to_cpu(sb->bblog_size) > (PAGE_SIZE / 512))
-			return -EINVAL;
+	} else if (sb->bblog_offset != 0)
 		rdev->badblocks.shift = 0;
-	}
 
 	if ((le32_to_cpu(sb->feature_map) &
 	    (MD_FEATURE_PPL | MD_FEATURE_MULTIPLE_PPLS))) {
@@ -5474,15 +5471,7 @@ consistency_policy_store(struct mddev *mddev, const char *buf, size_t len)
 		else
 			err = -EBUSY;
 	} else if (mddev->external && strncmp(buf, "ppl", 3) == 0) {
-		/* md_run() holds the lock until ->pers is set */
-		err = mddev_lock(mddev);
-		if (err)
-			return err;
-		if (mddev->pers)
-			err = -EBUSY;
-		else
-			set_bit(MD_HAS_PPL, &mddev->flags);
-		mddev_unlock(mddev);
+		set_bit(MD_HAS_PPL, &mddev->flags);
 	} else {
 		err = -EINVAL;
 	}
@@ -6261,15 +6250,7 @@ static void md_clean(struct mddev *mddev)
 	mddev->persistent = 0;
 	mddev->level = LEVEL_NONE;
 	mddev->clevel[0] = 0;
-	/*
-	 * Don't clear MD_CLOSING, or mddev can be opened again.
-	 * 'hold_active != 0' means mddev is still in the creation
-	 * process and will be used later.
-	 */
-	if (mddev->hold_active)
-		mddev->flags = 0;
-	else
-		mddev->flags &= BIT_ULL_MASK(MD_CLOSING);
+	mddev->flags = 0;
 	mddev->sb_flags = 0;
 	mddev->ro = 0;
 	mddev->metadata_type[0] = 0;
@@ -7562,6 +7543,7 @@ static inline bool md_ioctl_valid(unsigned int cmd)
 {
 	switch (cmd) {
 	case ADD_NEW_DISK:
+	case BLKROSET:
 	case GET_ARRAY_INFO:
 	case GET_BITMAP_FILE:
 	case GET_DISK_INFO:
@@ -7588,6 +7570,8 @@ static int md_ioctl(struct block_device *bdev, fmode_t mode,
 	int err = 0;
 	void __user *argp = (void __user *)arg;
 	struct mddev *mddev = NULL;
+	int ro;
+	bool did_set_md_closing = false;
 
 	if (!md_ioctl_valid(cmd))
 		return -ENOTTY;
@@ -7669,6 +7653,7 @@ static int md_ioctl(struct block_device *bdev, fmode_t mode,
 			err = -EBUSY;
 			goto out;
 		}
+		did_set_md_closing = true;
 		mutex_unlock(&mddev->open_mutex);
 		sync_blockdev(bdev);
 	}
@@ -7763,6 +7748,35 @@ static int md_ioctl(struct block_device *bdev, fmode_t mode,
 			goto unlock;
 		}
 		break;
+
+	case BLKROSET:
+		if (get_user(ro, (int __user *)(arg))) {
+			err = -EFAULT;
+			goto unlock;
+		}
+		err = -EINVAL;
+
+		/* if the bdev is going readonly the value of mddev->ro
+		 * does not matter, no writes are coming
+		 */
+		if (ro)
+			goto unlock;
+
+		/* are we are already prepared for writes? */
+		if (mddev->ro != 1)
+			goto unlock;
+
+		/* transitioning to readauto need only happen for
+		 * arrays that call md_write_start
+		 */
+		if (mddev->pers) {
+			err = restart_array(mddev);
+			if (err == 0) {
+				mddev->ro = 2;
+				set_disk_ro(mddev->gendisk, 0);
+			}
+		}
+		goto unlock;
 	}
 
 	/*
@@ -7832,7 +7846,7 @@ unlock:
 		mddev->hold_active = 0;
 	mddev_unlock(mddev);
 out:
-	if (cmd == STOP_ARRAY_RO || (err && cmd == STOP_ARRAY))
+	if(did_set_md_closing)
 		clear_bit(MD_CLOSING, &mddev->flags);
 	return err;
 }
@@ -7855,36 +7869,6 @@ static int md_compat_ioctl(struct block_device *bdev, fmode_t mode,
 	return md_ioctl(bdev, mode, cmd, arg);
 }
 #endif /* CONFIG_COMPAT */
-
-static int md_set_read_only(struct block_device *bdev, bool ro)
-{
-	struct mddev *mddev = bdev->bd_disk->private_data;
-	int err;
-
-	err = mddev_lock(mddev);
-	if (err)
-		return err;
-
-	if (!mddev->raid_disks && !mddev->external) {
-		err = -ENODEV;
-		goto out_unlock;
-	}
-
-	/*
-	 * Transitioning to read-auto need only happen for arrays that call
-	 * md_write_start and which are not ready for writes yet.
-	 */
-	if (!ro && mddev->ro == 1 && mddev->pers) {
-		err = restart_array(mddev);
-		if (err)
-			goto out_unlock;
-		mddev->ro = 2;
-	}
-
-out_unlock:
-	mddev_unlock(mddev);
-	return err;
-}
 
 static int md_open(struct block_device *bdev, fmode_t mode)
 {
@@ -7962,7 +7946,6 @@ const struct block_device_operations md_fops =
 #endif
 	.getgeo		= md_getgeo,
 	.check_events	= md_check_events,
-	.set_read_only	= md_set_read_only,
 };
 
 static int md_thread(void *arg)
@@ -8985,10 +8968,8 @@ void md_do_sync(struct md_thread *thread)
 			 */
 			md_new_event(mddev);
 
-		if (last_check + window > io_sectors || j == max_sectors) {
-			cond_resched();
+		if (last_check + window > io_sectors || j == max_sectors)
 			continue;
-		}
 
 		last_check = io_sectors;
 	repeat:

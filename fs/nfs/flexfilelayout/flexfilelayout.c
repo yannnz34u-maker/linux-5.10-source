@@ -378,7 +378,7 @@ ff_layout_alloc_lseg(struct pnfs_layout_hdr *lh,
 
 	xdr_init_decode_pages(&stream, &buf, lgr->layoutp->pages,
 			      lgr->layoutp->len);
-	xdr_set_scratch_page(&stream, scratch);
+	xdr_set_scratch_buffer(&stream, page_address(scratch), PAGE_SIZE);
 
 	/* stripe unit and mirror_array_cnt */
 	rc = -EIO;
@@ -1370,26 +1370,11 @@ static void ff_layout_io_track_ds_error(struct pnfs_layout_segment *lseg,
 	dprintk("%s: err %d op %d status %u\n", __func__, err, opnum, status);
 }
 
-static bool ff_layout_io_state_lost(const struct nfs_pgio_header *hdr)
-{
-	struct nfs_open_context *ctx = hdr->args.context;
-
-	return test_bit(NFS_CONTEXT_BAD, &ctx->flags) ||
-	       !nfs4_valid_open_stateid(ctx->state) ||
-	       nfs4_lock_context_lost(ctx->state, hdr->args.lock_context);
-}
-
 /* NFS_PROTO call done callback routines */
 static int ff_layout_read_done_cb(struct rpc_task *task,
 				struct nfs_pgio_header *hdr)
 {
 	int err;
-
-	if (task->tk_status < 0 && !RPC_WAS_SENT(task) &&
-	    ff_layout_io_state_lost(hdr)) {
-		task->tk_status = -EIO;
-		return 0;
-	}
 
 	if (task->tk_status < 0) {
 		ff_layout_io_track_ds_error(hdr->lseg, hdr->pgio_mirror_idx,
@@ -1478,7 +1463,7 @@ static void ff_layout_read_record_layoutstats_done(struct rpc_task *task,
 static int ff_layout_read_prepare_common(struct rpc_task *task,
 					 struct nfs_pgio_header *hdr)
 {
-	if (unlikely(ff_layout_io_state_lost(hdr))) {
+	if (unlikely(test_bit(NFS_CONTEXT_BAD, &hdr->args.context->flags))) {
 		rpc_exit(task, -EIO);
 		return -EIO;
 	}
@@ -1519,6 +1504,8 @@ static void ff_layout_read_call_done(struct rpc_task *task, void *data)
 {
 	struct nfs_pgio_header *hdr = data;
 
+	dprintk("--> %s task->tk_status %d\n", __func__, task->tk_status);
+
 	if (test_bit(NFS_IOHDR_REDO, &hdr->flags) &&
 	    task->tk_status == 0) {
 		nfs4_sequence_done(task, &hdr->res.seq_res);
@@ -1556,12 +1543,6 @@ static int ff_layout_write_done_cb(struct rpc_task *task,
 {
 	loff_t end_offs = 0;
 	int err;
-
-	if (task->tk_status < 0 && !RPC_WAS_SENT(task) &&
-	    ff_layout_io_state_lost(hdr)) {
-		task->tk_status = -EIO;
-		return 0;
-	}
 
 	if (task->tk_status < 0) {
 		ff_layout_io_track_ds_error(hdr->lseg, hdr->pgio_mirror_idx,
@@ -1666,7 +1647,7 @@ static void ff_layout_write_record_layoutstats_done(struct rpc_task *task,
 static int ff_layout_write_prepare_common(struct rpc_task *task,
 					  struct nfs_pgio_header *hdr)
 {
-	if (unlikely(ff_layout_io_state_lost(hdr))) {
+	if (unlikely(test_bit(NFS_CONTEXT_BAD, &hdr->args.context->flags))) {
 		rpc_exit(task, -EIO);
 		return -EIO;
 	}

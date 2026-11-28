@@ -167,13 +167,24 @@ legacy_recdir_name_error(struct nfs4_client *clp, int error)
 
 static void
 __nfsd4_create_reclaim_record_grace(struct nfs4_client *clp,
-				    char *dname, struct nfsd_net *nn)
+		const char *dname, int len, struct nfsd_net *nn)
 {
-	struct xdr_netobj name = { .len = strlen(dname), .data = dname };
+	struct xdr_netobj name;
 	struct xdr_netobj princhash = { .len = 0, .data = NULL };
 	struct nfs4_client_reclaim *crp;
 
+	name.data = kmemdup(dname, len, GFP_KERNEL);
+	if (!name.data) {
+		dprintk("%s: failed to allocate memory for name.data!\n",
+			__func__);
+		return;
+	}
+	name.len = len;
 	crp = nfs4_client_to_reclaim(name, princhash, nn);
+	if (!crp) {
+		kfree(name.data);
+		return;
+	}
 	crp->cr_clp = clp;
 }
 
@@ -229,7 +240,8 @@ out_unlock:
 	inode_unlock(d_inode(dir));
 	if (status == 0) {
 		if (nn->in_grace)
-			__nfsd4_create_reclaim_record_grace(clp, dname, nn);
+			__nfsd4_create_reclaim_record_grace(clp, dname,
+					HEXDIR_LEN, nn);
 		vfs_fsync(nn->rec_file, 0);
 	} else {
 		printk(KERN_ERR "NFSD: failed to write recovery record"
@@ -242,7 +254,7 @@ out_creds:
 	nfs4_reset_creds(original_cred);
 }
 
-typedef int (recdir_func)(struct dentry *, char *, struct nfsd_net *);
+typedef int (recdir_func)(struct dentry *, struct dentry *, struct nfsd_net *);
 
 struct name_list {
 	char name[HEXDIR_LEN];
@@ -296,14 +308,23 @@ nfsd4_list_rec_dir(recdir_func *f, struct nfsd_net *nn)
 	}
 
 	status = iterate_dir(nn->rec_file, &ctx.ctx);
+	inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
 
 	list_for_each_entry_safe(entry, tmp, &ctx.names, list) {
-		if (!status)
-			status = f(dir, entry->name, nn);
-
+		if (!status) {
+			struct dentry *dentry;
+			dentry = lookup_one_len(entry->name, dir, HEXDIR_LEN-1);
+			if (IS_ERR(dentry)) {
+				status = PTR_ERR(dentry);
+				break;
+			}
+			status = f(dir, dentry, nn);
+			dput(dentry);
+		}
 		list_del(&entry->list);
 		kfree(entry);
 	}
+	inode_unlock(d_inode(dir));
 	nfs4_reset_creds(original_cred);
 
 	list_for_each_entry_safe(entry, tmp, &ctx.names, list) {
@@ -401,19 +422,18 @@ out:
 }
 
 static int
-purge_old(struct dentry *parent, char *cname, struct nfsd_net *nn)
+purge_old(struct dentry *parent, struct dentry *child, struct nfsd_net *nn)
 {
 	int status;
-	struct dentry *child;
 	struct xdr_netobj name;
 
-	if (strlen(cname) != HEXDIR_LEN - 1) {
-		printk("%s: illegal name %s in recovery directory\n",
-				__func__, cname);
+	if (child->d_name.len != HEXDIR_LEN - 1) {
+		printk("%s: illegal name %pd in recovery directory\n",
+				__func__, child);
 		/* Keep trying; maybe the others are OK: */
 		return 0;
 	}
-	name.data = kstrdup(cname, GFP_KERNEL);
+	name.data = kmemdup_nul(child->d_name.name, child->d_name.len, GFP_KERNEL);
 	if (!name.data) {
 		dprintk("%s: failed to allocate memory for name.data!\n",
 			__func__);
@@ -423,17 +443,10 @@ purge_old(struct dentry *parent, char *cname, struct nfsd_net *nn)
 	if (nfs4_has_reclaimed_state(name, nn))
 		goto out_free;
 
-	inode_lock_nested(d_inode(parent), I_MUTEX_PARENT);
-	child = lookup_one_len(cname, parent, HEXDIR_LEN - 1);
-	if (!IS_ERR(child)) {
-		status = vfs_rmdir(d_inode(parent), child);
-		if (status)
-			printk("failed to remove client recovery directory %pd\n",
-			       child);
-		dput(child);
-	}
-	inode_unlock(d_inode(parent));
-
+	status = vfs_rmdir(d_inode(parent), child);
+	if (status)
+		printk("failed to remove client recovery directory %pd\n",
+				child);
 out_free:
 	kfree(name.data);
 out:
@@ -464,18 +477,27 @@ out:
 }
 
 static int
-load_recdir(struct dentry *parent, char *cname, struct nfsd_net *nn)
+load_recdir(struct dentry *parent, struct dentry *child, struct nfsd_net *nn)
 {
-	struct xdr_netobj name = { .len = HEXDIR_LEN, .data = cname };
+	struct xdr_netobj name;
 	struct xdr_netobj princhash = { .len = 0, .data = NULL };
 
-	if (strlen(cname) != HEXDIR_LEN - 1) {
-		printk("%s: illegal name %s in recovery directory\n",
-				__func__, cname);
+	if (child->d_name.len != HEXDIR_LEN - 1) {
+		printk("%s: illegal name %pd in recovery directory\n",
+				__func__, child);
 		/* Keep trying; maybe the others are OK: */
 		return 0;
 	}
-	nfs4_client_to_reclaim(name, princhash, nn);
+	name.data = kmemdup_nul(child->d_name.name, child->d_name.len, GFP_KERNEL);
+	if (!name.data) {
+		dprintk("%s: failed to allocate memory for name.data!\n",
+			__func__);
+		goto out;
+	}
+	name.len = HEXDIR_LEN;
+	if (!nfs4_client_to_reclaim(name, princhash, nn))
+		kfree(name.data);
+out:
 	return 0;
 }
 
@@ -604,7 +626,7 @@ nfsd4_legacy_tracking_init(struct net *net)
 	status = nfsd4_load_reboot_recovery_data(net);
 	if (status)
 		goto err;
-	pr_info("NFSD: Using legacy client tracking operations.\n");
+	printk("NFSD: Using legacy client tracking operations.\n");
 	return 0;
 
 err:
@@ -718,9 +740,6 @@ struct cld_upcall {
 	struct list_head	 cu_list;
 	struct cld_net		*cu_net;
 	struct completion	 cu_done;
-	/* daemon has read the whole upcall; protected by cn_lock */
-	bool			 cu_inflight;
-	struct rpc_pipe_msg	 cu_pipe_msg;
 	union {
 		struct cld_msg_hdr	 cu_hdr;
 		struct cld_msg		 cu_msg;
@@ -732,22 +751,22 @@ static int
 __cld_pipe_upcall(struct rpc_pipe *pipe, void *cmsg, struct nfsd_net *nn)
 {
 	int ret;
+	struct rpc_pipe_msg msg;
 	struct cld_upcall *cup = container_of(cmsg, struct cld_upcall, cu_u);
-	struct rpc_pipe_msg *msg = &cup->cu_pipe_msg;
 
-	memset(msg, 0, sizeof(*msg));
-	msg->data = cmsg;
-	msg->len = nn->client_tracking_ops->msglen;
+	memset(&msg, 0, sizeof(msg));
+	msg.data = cmsg;
+	msg.len = nn->client_tracking_ops->msglen;
 
-	ret = rpc_queue_upcall(pipe, msg);
+	ret = rpc_queue_upcall(pipe, &msg);
 	if (ret < 0) {
 		goto out;
 	}
 
 	wait_for_completion(&cup->cu_done);
 
-	if (msg->errno < 0)
-		ret = msg->errno;
+	if (msg.errno < 0)
+		ret = msg.errno;
 out:
 	return ret;
 }
@@ -774,8 +793,6 @@ __cld_pipe_inprogress_downcall(const struct cld_msg_v2 __user *cmsg,
 {
 	uint8_t cmd, princhashlen;
 	struct xdr_netobj name, princhash = { .len = 0, .data = NULL };
-	char *namecopy __free(kfree) = NULL;
-	char *princhashcopy __free(kfree) = NULL;
 	uint16_t namelen;
 	struct cld_net *cn = nn->cld_net;
 
@@ -794,25 +811,20 @@ __cld_pipe_inprogress_downcall(const struct cld_msg_v2 __user *cmsg,
 				dprintk("%s: namelen should not be zero", __func__);
 				return -EINVAL;
 			}
-			namecopy = memdup_user(&ci->cc_name.cn_id, namelen);
-			if (IS_ERR(namecopy))
-				return PTR_ERR(namecopy);
-			name.data = namecopy;
+			name.data = memdup_user(&ci->cc_name.cn_id, namelen);
+			if (IS_ERR_OR_NULL(name.data))
+				return -EFAULT;
 			name.len = namelen;
 			if (get_user(princhashlen, &ci->cc_princhash.cp_len))
 				return -EFAULT;
-			if (princhashlen > SHA256_DIGEST_SIZE) {
-				dprintk("%s: invalid princhashlen (%u)",
-					__func__, princhashlen);
-				return -EINVAL;
-			}
 			if (princhashlen > 0) {
-				princhashcopy = memdup_user(
-					&ci->cc_princhash.cp_data,
-					princhashlen);
-				if (IS_ERR(princhashcopy))
-					return PTR_ERR(princhashcopy);
-				princhash.data = princhashcopy;
+				princhash.data = memdup_user(
+						&ci->cc_princhash.cp_data,
+						princhashlen);
+				if (IS_ERR_OR_NULL(princhash.data)) {
+					kfree(name.data);
+					return -EFAULT;
+				}
 				princhash.len = princhashlen;
 			} else
 				princhash.len = 0;
@@ -826,21 +838,21 @@ __cld_pipe_inprogress_downcall(const struct cld_msg_v2 __user *cmsg,
 				dprintk("%s: namelen should not be zero", __func__);
 				return -EINVAL;
 			}
-			namecopy = memdup_user(&cnm->cn_id, namelen);
-			if (IS_ERR(namecopy))
-				return PTR_ERR(namecopy);
-			name.data = namecopy;
+			name.data = memdup_user(&cnm->cn_id, namelen);
+			if (IS_ERR_OR_NULL(name.data))
+				return -EFAULT;
 			name.len = namelen;
 		}
-#ifdef CONFIG_NFSD_V4
 		if (name.len > 5 && memcmp(name.data, "hash:", 5) == 0) {
 			name.len = name.len - 5;
-			name.data = name.data + 5;
+			memmove(name.data, name.data + 5, name.len);
 			cn->cn_has_legacy = true;
 		}
-#endif
-		if (!nfs4_client_to_reclaim(name, princhash, nn))
+		if (!nfs4_client_to_reclaim(name, princhash, nn)) {
+			kfree(name.data);
+			kfree(princhash.data);
 			return -EFAULT;
+		}
 		return nn->client_tracking_ops->msglen;
 	}
 	return -EFAULT;
@@ -885,13 +897,6 @@ cld_pipe_downcall(struct file *filp, const char __user *src, size_t mlen)
 	spin_lock(&cn->cn_lock);
 	list_for_each_entry(tmp, &cn->cn_list, cu_list) {
 		if (get_unaligned(&tmp->cu_u.cu_hdr.cm_xid) == xid) {
-			/*
-			 * Completing now would return the waiter
-			 * while its message is still queued on the
-			 * pipe.
-			 */
-			if (!tmp->cu_inflight)
-				break;
 			cup = tmp;
 			if (status != -EINPROGRESS)
 				list_del_init(&cup->cu_list);
@@ -900,20 +905,17 @@ cld_pipe_downcall(struct file *filp, const char __user *src, size_t mlen)
 	}
 	spin_unlock(&cn->cn_lock);
 
-	/* no upcall to complete? */
+	/* couldn't find upcall? */
 	if (!cup) {
-		dprintk("%s: no completable upcall -- xid=%u\n", __func__, xid);
+		dprintk("%s: couldn't find upcall -- xid=%u\n", __func__, xid);
 		return -EINVAL;
 	}
 
 	if (status == -EINPROGRESS)
 		return __cld_pipe_inprogress_downcall(cmsg, nn);
 
-	if (copy_from_user(&cup->cu_u.cu_msg_v2, src, mlen) != 0) {
-		cup->cu_pipe_msg.errno = -EFAULT;
-		complete(&cup->cu_done);
+	if (copy_from_user(&cup->cu_u.cu_msg_v2, src, mlen) != 0)
 		return -EFAULT;
-	}
 
 	complete(&cup->cu_done);
 	return mlen;
@@ -922,52 +924,21 @@ cld_pipe_downcall(struct file *filp, const char __user *src, size_t mlen)
 static void
 cld_pipe_destroy_msg(struct rpc_pipe_msg *msg)
 {
-	struct cld_upcall *cup = container_of(msg, struct cld_upcall,
-						 cu_pipe_msg);
-	struct cld_net *cn = cup->cu_net;
+	struct cld_msg *cmsg = msg->data;
+	struct cld_upcall *cup = container_of(cmsg, struct cld_upcall,
+						 cu_u.cu_msg);
 
-	/*
-	 * errno >= 0 means the daemon read the whole message and a
-	 * downcall will complete the upcall.
-	 */
-	spin_lock(&cn->cn_lock);
-	cup->cu_inflight = msg->errno >= 0;
-	spin_unlock(&cn->cn_lock);
-
+	/* errno >= 0 means we got a downcall */
 	if (msg->errno >= 0)
 		return;
 
 	complete(&cup->cu_done);
 }
 
-/*
- * An upcall the daemon has consumed is off every pipe list, so the
- * purge in rpc_pipe_release() and rpc_close_pipes() cannot reach it.
- * Release its waiter here instead; no downcall can arrive now.
- */
-static void
-cld_release_pipe(struct inode *inode)
-{
-	struct nfsd_net *nn = net_generic(inode->i_sb->s_fs_info, nfsd_net_id);
-	struct cld_net *cn = nn->cld_net;
-	struct cld_upcall *cup;
-
-	spin_lock(&cn->cn_lock);
-	list_for_each_entry(cup, &cn->cn_list, cu_list) {
-		if (!cup->cu_inflight)
-			continue;
-		cup->cu_inflight = false;
-		cup->cu_pipe_msg.errno = -EPIPE;
-		complete(&cup->cu_done);
-	}
-	spin_unlock(&cn->cn_lock);
-}
-
 static const struct rpc_pipe_ops cld_upcall_ops = {
 	.upcall		= rpc_pipe_generic_upcall,
 	.downcall	= cld_pipe_downcall,
 	.destroy_msg	= cld_pipe_destroy_msg,
-	.release_pipe	= cld_release_pipe,
 };
 
 static struct dentry *
@@ -1069,7 +1040,7 @@ nfsd4_init_cld_pipe(struct net *net)
 
 	status = __nfsd4_init_cld_pipe(net);
 	if (!status)
-		pr_info("NFSD: Using old nfsdcld client tracking operations.\n");
+		printk("NFSD: Using old nfsdcld client tracking operations.\n");
 	return status;
 }
 
@@ -1646,7 +1617,7 @@ nfsd4_cld_tracking_init(struct net *net)
 		nfs4_release_reclaim(nn);
 		goto err_remove;
 	} else
-		pr_info("NFSD: Using nfsdcld client tracking operations.\n");
+		printk("NFSD: Using nfsdcld client tracking operations.\n");
 	return 0;
 
 err_remove:
@@ -1905,7 +1876,7 @@ nfsd4_umh_cltrack_init(struct net *net)
 	ret = nfsd4_umh_cltrack_upcall("init", NULL, grace_start, NULL);
 	kfree(grace_start);
 	if (!ret)
-		pr_info("NFSD: Using UMH upcall client tracking operations.\n");
+		printk("NFSD: Using UMH upcall client tracking operations.\n");
 	return ret;
 }
 

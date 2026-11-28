@@ -1113,15 +1113,6 @@ static int ceph_get_tree(struct fs_context *fc)
 	dout("root %p inode %p ino %llx.%llx\n", res,
 	     d_inode(res), ceph_vinop(d_inode(res)));
 	fc->root = fsc->sb->s_root;
-
-	/*
-	 * The mount is up.  sget_fc() leaves SB_ACTIVE unset, and, unlike
-	 * filesystems that go through vfs_get_super(), nothing else sets
-	 * it here, so iput_final() would always evict an inode whose
-	 * ->drop_inode() asks to retain it.  Set it like nfs_get_tree()
-	 * does.
-	 */
-	sb->s_flags |= SB_ACTIVE;
 	return 0;
 
 out_splat:
@@ -1357,3 +1348,4 @@ MODULE_AUTHOR("Yehuda Sadeh <yehuda@hq.newdream.net>");
 MODULE_AUTHOR("Patience Warnick <patience@newdream.net>");
 MODULE_DESCRIPTION("Ceph filesystem for Linux");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);

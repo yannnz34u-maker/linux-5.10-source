@@ -969,7 +969,9 @@ int adau17x1_resume(struct snd_soc_component *component)
 	if (adau->switch_mode)
 		adau->switch_mode(component->dev);
 
-	return regcache_sync(adau->regmap);
+	regcache_sync(adau->regmap);
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(adau17x1_resume);
 

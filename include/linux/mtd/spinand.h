@@ -208,7 +208,7 @@ struct spinand_devid {
 };
 
 /**
- * struct spinand_manufacturer_ops - SPI NAND manufacturer specific operations
+ * struct manufacurer_ops - SPI NAND manufacturer specific operations
  * @init: initialize a SPI NAND device
  * @cleanup: cleanup a SPI NAND device
  *

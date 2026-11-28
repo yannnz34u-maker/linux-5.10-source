@@ -408,11 +408,6 @@ static int blkdev_roset(struct block_device *bdev, fmode_t mode,
 		return ret;
 	if (get_user(n, (int __user *)arg))
 		return -EFAULT;
-	if (bdev->bd_disk->fops->set_read_only) {
-		ret = bdev->bd_disk->fops->set_read_only(bdev, n);
-		if (ret)
-			return ret;
-	}
 	set_device_ro(bdev, n);
 	return 0;
 }
@@ -692,8 +687,8 @@ long compat_blkdev_ioctl(struct file *file, unsigned cmd, unsigned long arg)
 		return compat_put_ulong(argp, size >> 9);
 
 	/* The data is compatible, but the command number is different */
-	case BLKBSZGET_32: /* get the soft block size (cf. BLKSSZGET) */
-		return put_int(argp, block_size(bdev));
+	case BLKBSZGET_32: /* get the logical block size (cf. BLKSSZGET) */
+		return put_int(argp, bdev_logical_block_size(bdev));
 	case BLKBSZSET_32:
 		return blkdev_bszset(bdev, mode, argp);
 	case BLKGETSIZE64_32:

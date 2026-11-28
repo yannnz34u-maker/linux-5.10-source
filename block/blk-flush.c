@@ -467,11 +467,13 @@ int blkdev_issue_flush(struct block_device *bdev, gfp_t gfp_mask)
 }
 EXPORT_SYMBOL(blkdev_issue_flush);
 
+#include <trace/hooks/block.h>
 struct blk_flush_queue *blk_alloc_flush_queue(int node, int cmd_size,
 					      gfp_t flags)
 {
 	struct blk_flush_queue *fq;
 	int rq_sz = sizeof(struct request);
+	bool skip = false;
 
 	fq = kzalloc_node(sizeof(*fq), flags, node);
 	if (!fq)
@@ -479,8 +481,12 @@ struct blk_flush_queue *blk_alloc_flush_queue(int node, int cmd_size,
 
 	spin_lock_init(&fq->mq_flush_lock);
 
-	rq_sz = round_up(rq_sz + cmd_size, cache_line_size());
-	fq->flush_rq = kzalloc_node(rq_sz, flags, node);
+	trace_android_vh_blk_alloc_flush_queue(&skip, cmd_size, flags, node,
+					       fq);
+	if (!skip) {
+		rq_sz = round_up(rq_sz + cmd_size, cache_line_size());
+		fq->flush_rq = kzalloc_node(rq_sz, flags, node);
+	}
 	if (!fq->flush_rq)
 		goto fail_rq;
 
@@ -509,28 +515,3 @@ void blk_free_flush_queue(struct blk_flush_queue *fq)
 	kfree(fq->flush_rq);
 	kfree(fq);
 }
-
-/*
- * Allow driver to set its own lock class to fq->mq_flush_lock for
- * avoiding lockdep complaint.
- *
- * flush_end_io() may be called recursively from some driver, such as
- * nvme-loop, so lockdep may complain 'possible recursive locking' because
- * all 'struct blk_flush_queue' instance share same mq_flush_lock lock class
- * key. We need to assign different lock class for these driver's
- * fq->mq_flush_lock for avoiding the lockdep warning.
- *
- * Use dynamically allocated lock class key for each 'blk_flush_queue'
- * instance is over-kill, and more worse it introduces horrible boot delay
- * issue because synchronize_rcu() is implied in lockdep_unregister_key which
- * is called for each hctx release. SCSI probing may synchronously create and
- * destroy lots of MQ request_queues for non-existent devices, and some robot
- * test kernel always enable lockdep option. It is observed that more than half
- * an hour is taken during SCSI MQ probe with per-fq lock class.
- */
-void blk_mq_hctx_set_fq_lock_class(struct blk_mq_hw_ctx *hctx,
-		struct lock_class_key *key)
-{
-	lockdep_set_class(&hctx->fq->mq_flush_lock, key);
-}
-EXPORT_SYMBOL_GPL(blk_mq_hctx_set_fq_lock_class);

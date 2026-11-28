@@ -861,8 +861,6 @@ root_found:
 	if (!sb_set_blocksize(s, orig_zonesize))
 		goto out_freesbi;
 
-	sbi->s_session_start = (sector_t)vol_desc_start <<
-				(ISOFS_BLOCK_BITS - s->s_blocksize_bits);
 	sbi->s_nls_iocharset = NULL;
 
 #ifdef CONFIG_JOLIET
@@ -1636,3 +1634,4 @@ static void __exit exit_iso9660_fs(void)
 module_init(init_iso9660_fs)
 module_exit(exit_iso9660_fs)
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);

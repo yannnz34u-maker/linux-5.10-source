@@ -717,7 +717,9 @@ static int rt1308_resume(struct snd_soc_component *component)
 	struct rt1308_priv *rt1308 = snd_soc_component_get_drvdata(component);
 
 	regcache_cache_only(rt1308->regmap, false);
-	return regcache_sync(rt1308->regmap);
+	regcache_sync(rt1308->regmap);
+
+	return 0;
 }
 #else
 #define rt1308_suspend NULL

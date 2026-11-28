@@ -1083,19 +1083,12 @@ static int udf_fill_partdesc_info(struct super_block *sb,
 	struct udf_part_map *map;
 	struct udf_sb_info *sbi = UDF_SB(sb);
 	struct partitionHeaderDesc *phd;
-	u32 sum;
 	int err;
 
 	map = &sbi->s_partmaps[p_index];
 
 	map->s_partition_len = le32_to_cpu(p->partitionLength); /* blocks */
 	map->s_partition_root = le32_to_cpu(p->partitionStartingLocation);
-	if (check_add_overflow(map->s_partition_root, map->s_partition_len,
-			       &sum)) {
-		udf_err(sb, "Partition %d has invalid location %u + %u\n",
-			p_index, map->s_partition_root, map->s_partition_len);
-		return -EFSCORRUPTED;
-	}
 
 	if (p->accessType == cpu_to_le32(PD_ACCESS_TYPE_READ_ONLY))
 		map->s_partition_flags |= UDF_PART_FLAG_READ_ONLY;
@@ -1151,14 +1144,6 @@ static int udf_fill_partdesc_info(struct super_block *sb,
 		bitmap->s_extPosition = le32_to_cpu(
 				phd->unallocSpaceBitmap.extPosition);
 		map->s_partition_flags |= UDF_PART_FLAG_UNALLOC_BITMAP;
-		/* Check whether math over bitmap won't overflow. */
-		if (check_add_overflow(map->s_partition_len,
-				       (u32)(sizeof(struct spaceBitmapDesc) << 3),
-				       &sum)) {
-			udf_err(sb, "Partition %d is too long (%u)\n", p_index,
-				map->s_partition_len);
-			return -EFSCORRUPTED;
-		}
 		udf_debug("unallocSpaceBitmap (part %d) @ %u\n",
 			  p_index, bitmap->s_extPosition);
 	}
@@ -1574,23 +1559,6 @@ out_bh:
 	return ret;
 }
 
-static bool udf_lvid_valid(struct super_block *sb,
-			   struct logicalVolIntegrityDesc *lvid)
-{
-	u32 parts, impuselen;
-
-	parts = le32_to_cpu(lvid->numOfPartitions);
-	impuselen = le32_to_cpu(lvid->lengthOfImpUse);
-	if (sizeof(struct logicalVolIntegrityDescImpUse) > impuselen ||
-	    impuselen >= sb->s_blocksize)
-		return false;
-	if (parts >= sb->s_blocksize ||
-	    sizeof(struct logicalVolIntegrityDesc) + impuselen +
-	    2 * parts * sizeof(u32) > sb->s_blocksize)
-		return false;
-	return true;
-}
-
 /*
  * Find the prevailing Logical Volume Integrity Descriptor.
  */
@@ -1601,6 +1569,7 @@ static void udf_load_logicalvolint(struct super_block *sb, struct kernel_extent_
 	struct udf_sb_info *sbi = UDF_SB(sb);
 	struct logicalVolIntegrityDesc *lvid;
 	int indirections = 0;
+	u32 parts, impuselen;
 
 	while (++indirections <= UDF_MAX_LVID_NESTING) {
 		final_bh = NULL;
@@ -1622,27 +1591,32 @@ static void udf_load_logicalvolint(struct super_block *sb, struct kernel_extent_
 		if (!final_bh)
 			return;
 
-		lvid = (struct logicalVolIntegrityDesc *)final_bh->b_data;
-		if (udf_lvid_valid(sb, lvid)) {
-			brelse(sbi->s_lvid_bh);
-			sbi->s_lvid_bh = final_bh;
-		} else {
-			udf_warn(sb, "Corrupted LVID (parts=%u, impuselen=%u), "
-				 "ignoring.\n",
-				 le32_to_cpu(lvid->numOfPartitions),
-				 le32_to_cpu(lvid->lengthOfImpUse));
-		}
+		brelse(sbi->s_lvid_bh);
+		sbi->s_lvid_bh = final_bh;
 
+		lvid = (struct logicalVolIntegrityDesc *)final_bh->b_data;
 		if (lvid->nextIntegrityExt.extLength == 0)
-			return;
+			goto check;
 
 		loc = leea_to_cpu(lvid->nextIntegrityExt);
 	}
 
 	udf_warn(sb, "Too many LVID indirections (max %u), ignoring.\n",
 		UDF_MAX_LVID_NESTING);
+out_err:
 	brelse(sbi->s_lvid_bh);
 	sbi->s_lvid_bh = NULL;
+	return;
+check:
+	parts = le32_to_cpu(lvid->numOfPartitions);
+	impuselen = le32_to_cpu(lvid->lengthOfImpUse);
+	if (parts >= sb->s_blocksize || impuselen >= sb->s_blocksize ||
+	    sizeof(struct logicalVolIntegrityDesc) + impuselen +
+	    2 * parts * sizeof(u32) > sb->s_blocksize) {
+		udf_warn(sb, "Corrupted LVID (parts=%u, impuselen=%u), "
+			 "ignoring.\n", parts, impuselen);
+		goto out_err;
+	}
 }
 
 /*
@@ -2605,5 +2579,6 @@ static unsigned int udf_count_free(struct super_block *sb)
 MODULE_AUTHOR("Ben Fennema");
 MODULE_DESCRIPTION("Universal Disk Format Filesystem");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS(ANDROID_GKI_VFS_EXPORT_ONLY);
 module_init(init_udf_fs)
 module_exit(exit_udf_fs)

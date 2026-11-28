@@ -275,11 +275,9 @@ static int lm3692x_leds_enable(struct lm3692x_led *led)
 
 	ret = regmap_update_bits(led->regmap, LM3692X_EN, LM3692X_ENABLE_MASK,
 				 enable_state | LM3692X_DEVICE_EN);
-	if (ret)
-		goto out;
 
 	led->enabled = true;
-	return 0;
+	return ret;
 out:
 	dev_err(&led->client->dev, "Fail writing initialization values\n");
 

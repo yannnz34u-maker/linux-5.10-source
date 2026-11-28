@@ -485,7 +485,7 @@ skip_xmit:
 			cvmx_fau_fetch_and_add32(FAU_TOTAL_TX_TO_CLEAN, 1);
 	}
 
-	if ((total_to_clean & 0x3ff) == 0) {
+	if (total_to_clean & 0x3ff) {
 		/*
 		 * Schedule the cleanup tasklet every 1024 packets for
 		 * the pathological case of high traffic on one port

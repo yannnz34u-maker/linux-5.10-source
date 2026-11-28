@@ -11,7 +11,6 @@
 #include <linux/security.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/slab.h>
-#include <linux/overflow.h>
 
 #define XATTR_CEPH_PREFIX "ceph."
 #define XATTR_CEPH_PREFIX_LEN (sizeof (XATTR_CEPH_PREFIX) - 1)
@@ -711,23 +710,14 @@ start:
 		}
 		err = -EIO;
 		while (numattr--) {
-			int names_size, vals_size;
-
 			ceph_decode_32_safe(&p, end, len, bad);
 			namelen = len;
 			name = p;
-			ceph_decode_need(&p, end, namelen, bad);
 			p += len;
 			ceph_decode_32_safe(&p, end, len, bad);
 			ceph_decode_need(&p, end, len, bad);
 			val = p;
 			p += len;
-			if (namelen > INT_MAX || len > INT_MAX ||
-			    check_add_overflow(ci->i_xattrs.names_size,
-					       (int)namelen, &names_size) ||
-			    check_add_overflow(ci->i_xattrs.vals_size,
-					       (int)len, &vals_size))
-				goto bad;
 
 			err = __set_xattr(ci, name, namelen, val, len,
 					  0, 0, &xattrs[numattr]);
@@ -1175,7 +1165,8 @@ out:
 
 static int ceph_get_xattr_handler(const struct xattr_handler *handler,
 				  struct dentry *dentry, struct inode *inode,
-				  const char *name, void *value, size_t size)
+				  const char *name, void *value, size_t size,
+				  int flags)
 {
 	if (!ceph_is_valid_xattr(name))
 		return -EOPNOTSUPP;

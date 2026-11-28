@@ -1119,7 +1119,8 @@ static void snapshot_merge_next_chunks(struct dm_snapshot *s)
 	for (i = 0; i < linear_chunks; i++)
 		__check_for_conflicting_io(s, old_chunk + i);
 
-	dm_kcopyd_copy(s->kcopyd_client, &src, 1, &dest, 0, merge_callback, s);
+	dm_kcopyd_copy(s->kcopyd_client, &src, 1, &dest, 1 << DM_KCOPYD_SNAP_MERGE,
+		       merge_callback, s);
 	return;
 
 shut:
@@ -1319,20 +1320,6 @@ static int snapshot_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		ti->error = "Couldn't create exception store";
 		r = -EINVAL;
 		goto bad_store;
-	}
-
-	/*
-	 * snapshot-merge requires the optional prepare_merge/commit_merge
-	 * callbacks; the transient exception store does not implement them.
-	 * The handover path checks this in __validate_exception_handover(),
-	 * but a directly constructed snapshot-merge never goes through it.
-	 */
-	if (dm_target_is_snapshot_merge(ti) &&
-	    (!s->store->type->prepare_merge ||
-	     !s->store->type->commit_merge)) {
-		ti->error = "Snapshot exception store does not support snapshot-merge.";
-		r = -EINVAL;
-		goto bad_hash_tables;
 	}
 
 	argv += args_used;

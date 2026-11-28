@@ -77,9 +77,9 @@
 #include <linux/capability.h>
 #include <linux/user_namespace.h>
 #include <linux/indirect_call_wrapper.h>
+#include <trace/hooks/net.h>
 
 #include "datagram.h"
-#include "sock_destructor.h"
 
 struct kmem_cache *skbuff_head_cache __ro_after_init;
 static struct kmem_cache *skbuff_fclone_cache __ro_after_init;
@@ -708,6 +708,7 @@ void kfree_skb(struct sk_buff *skb)
 	if (!skb_unref(skb))
 		return;
 
+	trace_android_vh_kfree_skb(skb);
 	trace_kfree_skb(skb, __builtin_return_address(0));
 	__kfree_skb(skb);
 }
@@ -1784,39 +1785,30 @@ int __skb_unclone_keeptruesize(struct sk_buff *skb, gfp_t pri)
 struct sk_buff *skb_expand_head(struct sk_buff *skb, unsigned int headroom)
 {
 	int delta = headroom - skb_headroom(skb);
-	int osize = skb_end_offset(skb);
-	struct sock *sk = skb->sk;
 
 	if (WARN_ONCE(delta <= 0,
 		      "%s is expecting an increase in the headroom", __func__))
 		return skb;
 
-	delta = SKB_DATA_ALIGN(delta);
-	/* pskb_expand_head() might crash, if skb is shared. */
-	if (skb_shared(skb) || !is_skb_wmem(skb)) {
+	/* pskb_expand_head() might crash, if skb is shared */
+	if (skb_shared(skb)) {
 		struct sk_buff *nskb = skb_clone(skb, GFP_ATOMIC);
 
-		if (unlikely(!nskb))
-			goto fail;
-
-		if (sk)
-			skb_set_owner_w(nskb, sk);
-		consume_skb(skb);
+		if (likely(nskb)) {
+			if (skb->sk)
+				skb_set_owner_w(nskb, skb->sk);
+			consume_skb(skb);
+		} else {
+			kfree_skb(skb);
+		}
 		skb = nskb;
 	}
-	if (pskb_expand_head(skb, delta, 0, GFP_ATOMIC))
-		goto fail;
-
-	if (sk && is_skb_wmem(skb)) {
-		delta = skb_end_offset(skb) - osize;
-		refcount_add(delta, &sk->sk_wmem_alloc);
-		skb->truesize += delta;
+	if (skb &&
+	    pskb_expand_head(skb, SKB_DATA_ALIGN(delta), 0, GFP_ATOMIC)) {
+		kfree_skb(skb);
+		skb = NULL;
 	}
 	return skb;
-
-fail:
-	kfree_skb(skb);
-	return NULL;
 }
 EXPORT_SYMBOL(skb_expand_head);
 
@@ -3149,18 +3141,7 @@ void skb_copy_and_csum_dev(const struct sk_buff *skb, u8 *to)
 	else
 		csstart = skb_headlen(skb);
 
-	if (unlikely(csstart < 0 || csstart > skb_headlen(skb) ||
-		     (skb->ip_summed == CHECKSUM_PARTIAL &&
-		      csstart + skb->csum_offset + sizeof(__sum16) >
-		      skb->len))) {
-		WARN_ON_ONCE(IS_ENABLED(CONFIG_DEBUG_NET));
-		/* Send the frame without the checksum filled in, or send
-		 * zeroes if we can't even copy it.
-		 */
-		if (skb_copy_bits(skb, 0, to, skb->len))
-			memset(to, 0, skb->len);
-		return;
-	}
+	BUG_ON(csstart > skb_headlen(skb));
 
 	skb_copy_from_linear_data(skb, to, csstart);
 
@@ -3805,7 +3786,7 @@ struct sk_buff *skb_segment_list(struct sk_buff *skb,
 	unsigned int delta_len = 0;
 	struct sk_buff *tail = NULL;
 	struct sk_buff *nskb, *tmp;
-	int err;
+	int len_diff, err;
 
 	skb_push(skb, -skb_network_offset(skb) + offset);
 
@@ -3838,13 +3819,10 @@ struct sk_buff *skb_segment_list(struct sk_buff *skb,
 		else
 			tail->next = nskb;
 
-		/* nskb may be a clone with a NULL ->next: keep the remaining
-		 * members linked so that err_linearize frees them.
-		 */
-		nskb->next = list_skb;
-
-		if (unlikely(err))
+		if (unlikely(err)) {
+			nskb->next = list_skb;
 			goto err_linearize;
+		}
 
 		tail = nskb;
 
@@ -3853,9 +3831,11 @@ struct sk_buff *skb_segment_list(struct sk_buff *skb,
 		skb_push(nskb, -skb_network_offset(nskb) + offset);
 
 		skb_release_head_state(nskb);
+		len_diff = skb_network_header_len(nskb) - skb_network_header_len(skb);
 		 __copy_skb_header(nskb, skb);
 
 		skb_headers_offset_update(nskb, skb_headroom(nskb) - skb_headroom(skb));
+		nskb->transport_header += len_diff;
 		skb_copy_from_linear_data_offset(skb, -tnl_hlen,
 						 nskb->data - tnl_hlen,
 						 offset + tnl_hlen);

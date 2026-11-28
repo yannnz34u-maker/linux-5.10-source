@@ -81,24 +81,8 @@ static int module_slot_match(struct module *module, int idx)
 }
 
 #if IS_ENABLED(CONFIG_SND_MIXER_OSS)
-static DEFINE_MUTEX(mixer_oss_notify_mutex);
-static int (*mixer_oss_notify_callback)(struct snd_card *card, int cmd);
-
-void snd_mixer_oss_notify(struct snd_card *card, int cmd)
-{
-	guard(mutex)(&mixer_oss_notify_mutex);
-	if (mixer_oss_notify_callback)
-		mixer_oss_notify_callback(card, cmd);
-}
-EXPORT_SYMBOL(snd_mixer_oss_notify);
-
-void snd_mixer_oss_set_notify(int (*callback)(struct snd_card *, int))
-{
-	/* Wait for callbacks, including a final module_put(), to return. */
-	guard(mutex)(&mixer_oss_notify_mutex);
-	mixer_oss_notify_callback = callback;
-}
-EXPORT_SYMBOL(snd_mixer_oss_set_notify);
+int (*snd_mixer_oss_notify_callback)(struct snd_card *card, int free_flag);
+EXPORT_SYMBOL(snd_mixer_oss_notify_callback);
 #endif
 
 static int check_empty_slot(struct module *module, int slot)
@@ -426,7 +410,8 @@ int snd_card_disconnect(struct snd_card *card)
 	/* at this point, they cannot respond to any calls except release() */
 
 #if IS_ENABLED(CONFIG_SND_MIXER_OSS)
-	snd_mixer_oss_notify(card, SND_MIXER_OSS_NOTIFY_DISCONNECT);
+	if (snd_mixer_oss_notify_callback)
+		snd_mixer_oss_notify_callback(card, SND_MIXER_OSS_NOTIFY_DISCONNECT);
 #endif
 
 	/* notify all devices that we are disconnected */
@@ -486,7 +471,8 @@ EXPORT_SYMBOL_GPL(snd_card_disconnect_sync);
 static int snd_card_do_free(struct snd_card *card)
 {
 #if IS_ENABLED(CONFIG_SND_MIXER_OSS)
-	snd_mixer_oss_notify(card, SND_MIXER_OSS_NOTIFY_FREE);
+	if (snd_mixer_oss_notify_callback)
+		snd_mixer_oss_notify_callback(card, SND_MIXER_OSS_NOTIFY_FREE);
 #endif
 	snd_device_free_all(card);
 	if (card->private_free)
@@ -804,7 +790,8 @@ int snd_card_register(struct snd_card *card)
 		return err;
 
 #if IS_ENABLED(CONFIG_SND_MIXER_OSS)
-	snd_mixer_oss_notify(card, SND_MIXER_OSS_NOTIFY_REGISTER);
+	if (snd_mixer_oss_notify_callback)
+		snd_mixer_oss_notify_callback(card, SND_MIXER_OSS_NOTIFY_REGISTER);
 #endif
 	return 0;
 }

@@ -32,6 +32,7 @@
 #include <linux/hiddev.h>
 #include <linux/hid-debug.h>
 #include <linux/hidraw.h>
+#include <linux/uhid.h>
 
 #include "hid-ids.h"
 
@@ -289,8 +290,8 @@ static int hid_add_field(struct hid_parser *parser, unsigned report_type, unsign
 	offset = report->size;
 	report->size += parser->global.report_size * parser->global.report_count;
 
-	if (parser->device->ll_driver->max_buffer_size)
-		max_buffer_size = parser->device->ll_driver->max_buffer_size;
+	if (IS_BUILTIN(CONFIG_UHID) && parser->device->ll_driver == &uhid_hid_driver)
+		max_buffer_size = UHID_DATA_MAX;
 
 	/* Total size check: Allow for possible report index byte */
 	if (report->size > (max_buffer_size - 1) << 3) {
@@ -708,20 +709,13 @@ static void hid_close_report(struct hid_device *device)
  * Free a device structure, all reports, and all fields.
  */
 
-void hiddev_free(struct kref *ref)
-{
-	struct hid_device *hid = container_of(ref, struct hid_device, ref);
-
-	hid_close_report(hid);
-	kfree(hid->dev_rdesc);
-	kfree(hid);
-}
-
 static void hid_device_release(struct device *dev)
 {
 	struct hid_device *hid = to_hid_device(dev);
 
-	kref_put(&hid->ref, hiddev_free);
+	hid_close_report(hid);
+	kfree(hid->dev_rdesc);
+	kfree(hid);
 }
 
 /*
@@ -1360,8 +1354,8 @@ static u32 s32ton(__s32 value, unsigned n)
 	if (!value || !n)
 		return 0;
 
-	if (n >= 32)
-		return (u32) value;
+	if (n > 32)
+		n = 32;
 
 	a = value >> (n - 1);
 	if (a && a != -1)
@@ -1782,8 +1776,8 @@ out:
 }
 EXPORT_SYMBOL_GPL(__hid_request);
 
-int hid_report_raw_event(struct hid_device *hid, int type, u8 *data,
-			 size_t bufsize, u32 size, int interrupt)
+int __hid_report_raw_event(struct hid_device *hid, int type, u8 *data,
+			   size_t bufsize, u32 size, int interrupt)
 {
 	struct hid_report_enum *report_enum = hid->report_enum + type;
 	struct hid_report *report;
@@ -1820,8 +1814,8 @@ int hid_report_raw_event(struct hid_device *hid, int type, u8 *data,
 
 	rsize = hid_compute_report_size(report);
 
-	if (hid->ll_driver->max_buffer_size)
-		max_buffer_size = hid->ll_driver->max_buffer_size;
+	if (IS_BUILTIN(CONFIG_UHID) && hid->ll_driver == &uhid_hid_driver)
+		max_buffer_size = UHID_DATA_MAX;
 
 	if (report_enum->numbered && rsize >= max_buffer_size)
 		rsize = max_buffer_size - 1;
@@ -1860,6 +1854,13 @@ int hid_report_raw_event(struct hid_device *hid, int type, u8 *data,
 		hidinput_report_event(hid, report);
 
 	return ret;
+}
+EXPORT_SYMBOL_GPL(__hid_report_raw_event);
+
+int hid_report_raw_event(struct hid_device *hid, int type, u8 *data, u32 size,
+			 int interrupt)
+{
+	return __hid_report_raw_event(hid, type, data, size, size, interrupt);
 }
 EXPORT_SYMBOL_GPL(hid_report_raw_event);
 
@@ -1940,7 +1941,7 @@ int hid_safe_input_report(struct hid_device *hid, int type, u8 *data,
 			goto unlock;
 	}
 
-	ret = hid_report_raw_event(hid, type, data, bufsize, size, interrupt);
+	ret = __hid_report_raw_event(hid, type, data, bufsize, size, interrupt);
 
 unlock:
 	up(&hid->driver_input_lock);
@@ -2338,86 +2339,66 @@ bool hid_compare_device_paths(struct hid_device *hdev_a,
 }
 EXPORT_SYMBOL_GPL(hid_compare_device_paths);
 
-static bool hid_check_device_match(struct hid_device *hdev,
-				   struct hid_driver *hdrv,
-				   const struct hid_device_id **id)
-{
-	*id = hid_match_device(hdev, hdrv);
-	if (!*id)
-		return false;
-
-	if (hdrv->match)
-		return hdrv->match(hdev, hid_ignore_special_drivers);
-
-	/*
-	 * hid-generic implements .match(), so we must be dealing with a
-	 * different HID driver here, and can simply check if
-	 * hid_ignore_special_drivers is set or not.
-	 */
-	return !hid_ignore_special_drivers;
-}
-
-static int __hid_device_probe(struct hid_device *hdev, struct hid_driver *hdrv)
-{
-	const struct hid_device_id *id;
-	int ret;
-
-	if (!hid_check_device_match(hdev, hdrv, &id))
-		return -ENODEV;
-
-	hdev->devres_group_id = devres_open_group(&hdev->dev, NULL, GFP_KERNEL);
-	if (!hdev->devres_group_id)
-		return -ENOMEM;
-
-	/* reset the quirks that has been previously set */
-	hdev->quirks = hid_lookup_quirk(hdev);
-	hdev->driver = hdrv;
-
-	if (hdrv->probe) {
-		ret = hdrv->probe(hdev, id);
-	} else { /* default probe */
-		ret = hid_open_report(hdev);
-		if (!ret)
-			ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
-	}
-
-	/*
-	 * Note that we are not closing the devres group opened above so
-	 * even resources that were attached to the device after probe is
-	 * run are released when hid_device_remove() is executed. This is
-	 * needed as some drivers would allocate additional resources,
-	 * for example when updating firmware.
-	 */
-
-	if (ret) {
-		if (hdev->io_started)
-			hid_device_io_stop(hdev);
-		devres_release_group(&hdev->dev, hdev->devres_group_id);
-		hid_close_report(hdev);
-		hdev->driver = NULL;
-	}
-
-	return ret;
-}
-
 static int hid_device_probe(struct device *dev)
 {
-	struct hid_device *hdev = to_hid_device(dev);
 	struct hid_driver *hdrv = to_hid_driver(dev->driver);
+	struct hid_device *hdev = to_hid_device(dev);
+	const struct hid_device_id *id;
 	int ret = 0;
 
-	if (down_interruptible(&hdev->driver_input_lock))
-		return -EINTR;
-
+	if (down_interruptible(&hdev->driver_input_lock)) {
+		ret = -EINTR;
+		goto end;
+	}
 	hdev->io_started = false;
+
 	clear_bit(ffs(HID_STAT_REPROBED), &hdev->status);
 
-	if (!hdev->driver)
-		ret = __hid_device_probe(hdev, hdrv);
+	if (!hdev->driver) {
+		id = hid_match_device(hdev, hdrv);
+		if (id == NULL) {
+			ret = -ENODEV;
+			goto unlock;
+		}
 
+		if (hdrv->match) {
+			if (!hdrv->match(hdev, hid_ignore_special_drivers)) {
+				ret = -ENODEV;
+				goto unlock;
+			}
+		} else {
+			/*
+			 * hid-generic implements .match(), so if
+			 * hid_ignore_special_drivers is set, we can safely
+			 * return.
+			 */
+			if (hid_ignore_special_drivers) {
+				ret = -ENODEV;
+				goto unlock;
+			}
+		}
+
+		/* reset the quirks that has been previously set */
+		hdev->quirks = hid_lookup_quirk(hdev);
+		hdev->driver = hdrv;
+		if (hdrv->probe) {
+			ret = hdrv->probe(hdev, id);
+		} else { /* default probe */
+			ret = hid_open_report(hdev);
+			if (!ret)
+				ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+		}
+		if (ret) {
+			if (hdev->io_started)
+				hid_device_io_stop(hdev);
+			hid_close_report(hdev);
+			hdev->driver = NULL;
+		}
+	}
+unlock:
 	if (!hdev->io_started)
 		up(&hdev->driver_input_lock);
-
+end:
 	return ret;
 }
 
@@ -2435,10 +2416,6 @@ static int hid_device_remove(struct device *dev)
 			hdrv->remove(hdev);
 		else /* default remove */
 			hid_hw_stop(hdev);
-
-		/* Release all devres resources allocated by the driver */
-		devres_release_group(&hdev->dev, hdev->devres_group_id);
-
 		hid_close_report(hdev);
 		hdev->driver = NULL;
 	}
@@ -2553,12 +2530,10 @@ int hid_add_device(struct hid_device *hdev)
 			hid_warn(hdev, "bad device descriptor (%d)\n", ret);
 	}
 
-	hdev->id = atomic_inc_return(&id);
-
 	/* XXX hack, any other cleaner solution after the driver core
 	 * is converted to allow more than 20 bytes as the device name? */
 	dev_set_name(&hdev->dev, "%04X:%04X:%04X.%04X", hdev->bus,
-		     hdev->vendor, hdev->product, hdev->id);
+		     hdev->vendor, hdev->product, atomic_inc_return(&id));
 
 	hid_debug_register(hdev, dev_name(&hdev->dev));
 	ret = device_add(&hdev->dev);
@@ -2601,7 +2576,6 @@ struct hid_device *hid_allocate_device(void)
 	spin_lock_init(&hdev->debug_list_lock);
 	sema_init(&hdev->driver_input_lock, 1);
 	mutex_init(&hdev->ll_open_lock);
-	kref_init(&hdev->ref);
 
 	return hdev;
 }

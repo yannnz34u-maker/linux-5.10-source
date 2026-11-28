@@ -1,0 +1,17 @@
+Android Common Kernel
+Android GKI 5.10
+
+Repository:
+https://android.googlesource.com/kernel/common
+
+Branch:
+android12-5.10
+
+Commit:
+4c7c54d5282535632ad82a459d9a58e130a0452c
+
+Commit date:
+2026-11-25
+
+Version:
+4c7c54d52

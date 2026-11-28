@@ -210,10 +210,9 @@ static struct mesh_path *mpath_lookup(struct mesh_table *tbl, const u8 *dst,
 
 	mpath = rhashtable_lookup(&tbl->rhead, dst, mesh_rht_params);
 
-	if (mpath) {
+	if (mpath && mpath_expired(mpath)) {
 		spin_lock_bh(&mpath->state_lock);
-		if (mpath_expired(mpath))
-			mpath->flags &= ~MESH_PATH_ACTIVE;
+		mpath->flags &= ~MESH_PATH_ACTIVE;
 		spin_unlock_bh(&mpath->state_lock);
 	}
 	return mpath;
@@ -254,11 +253,11 @@ __mesh_path_lookup_by_idx(struct mesh_table *tbl, int idx)
 	if (!mpath)
 		return NULL;
 
-	spin_lock_bh(&mpath->state_lock);
-	if (mpath_expired(mpath))
+	if (mpath_expired(mpath)) {
+		spin_lock_bh(&mpath->state_lock);
 		mpath->flags &= ~MESH_PATH_ACTIVE;
-	spin_unlock_bh(&mpath->state_lock);
-
+		spin_unlock_bh(&mpath->state_lock);
+	}
 	return mpath;
 }
 
@@ -387,7 +386,7 @@ struct mesh_path *mesh_path_new(struct ieee80211_sub_if_data *sdata,
  * @dst: destination address of the path (ETH_ALEN length)
  * @sdata: local subif
  *
- * Returns: the new or the existing path on success, an ERR_PTR() on failure
+ * Returns: 0 on success
  *
  * State: the initial state of the new path is set to 0
  */
@@ -408,10 +407,8 @@ struct mesh_path *mesh_path_add(struct ieee80211_sub_if_data *sdata,
 		return ERR_PTR(-ENOSPC);
 
 	new_mpath = mesh_path_new(sdata, dst, GFP_ATOMIC);
-	if (!new_mpath) {
-		atomic_dec(&sdata->u.mesh.mpaths);
+	if (!new_mpath)
 		return ERR_PTR(-ENOMEM);
-	}
 
 	tbl = &sdata->u.mesh.mesh_paths;
 	spin_lock_bh(&tbl->walk_lock);
@@ -419,12 +416,11 @@ struct mesh_path *mesh_path_add(struct ieee80211_sub_if_data *sdata,
 						  &new_mpath->rhash,
 						  mesh_rht_params);
 	if (!mpath)
-		hlist_add_head_rcu(&new_mpath->walk_list, &tbl->walk_head);
+		hlist_add_head(&new_mpath->walk_list, &tbl->walk_head);
 	spin_unlock_bh(&tbl->walk_lock);
 
 	if (mpath) {
 		kfree(new_mpath);
-		atomic_dec(&sdata->u.mesh.mpaths);
 
 		if (IS_ERR(mpath))
 			return mpath;
@@ -450,15 +446,10 @@ int mpp_path_add(struct ieee80211_sub_if_data *sdata,
 	if (is_multicast_ether_addr(dst))
 		return -ENOTSUPP;
 
-	if (!atomic_add_unless(&sdata->u.mesh.mpaths, 1, MESH_MAX_MPATHS))
-		return -ENOSPC;
-
 	new_mpath = mesh_path_new(sdata, dst, GFP_ATOMIC);
 
-	if (!new_mpath) {
-		atomic_dec(&sdata->u.mesh.mpaths);
+	if (!new_mpath)
 		return -ENOMEM;
-	}
 
 	memcpy(new_mpath->mpp, mpp, ETH_ALEN);
 	tbl = &sdata->u.mesh.mpp_paths;
@@ -471,10 +462,8 @@ int mpp_path_add(struct ieee80211_sub_if_data *sdata,
 		hlist_add_head_rcu(&new_mpath->walk_list, &tbl->walk_head);
 	spin_unlock_bh(&tbl->walk_lock);
 
-	if (ret) {
+	if (ret)
 		kfree(new_mpath);
-		atomic_dec(&sdata->u.mesh.mpaths);
-	}
 
 	sdata->u.mesh.mpp_paths_generation++;
 	return ret;

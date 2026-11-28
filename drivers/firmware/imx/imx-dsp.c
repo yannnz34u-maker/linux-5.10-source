@@ -82,10 +82,8 @@ static int imx_dsp_probe(struct platform_device *pdev)
 		else
 			chan_name = kasprintf(GFP_KERNEL, "rxdb%d", i - 2);
 
-		if (!chan_name) {
-			ret = -ENOMEM;
-			goto out;
-		}
+		if (!chan_name)
+			return -ENOMEM;
 
 		dsp_chan = &dsp_ipc->chans[i];
 		cl = &dsp_chan->cl;

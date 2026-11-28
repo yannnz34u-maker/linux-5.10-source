@@ -665,11 +665,7 @@ static int bcm63xx_spi_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = spi_master_resume(master);
-	if (ret) {
-		clk_disable_unprepare(bs->clk);
-		return ret;
-	}
+	spi_master_resume(master);
 
 	return 0;
 }

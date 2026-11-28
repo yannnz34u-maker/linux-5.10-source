@@ -18,7 +18,7 @@
 #include <linux/etherdevice.h>
 #include <linux/phy.h>
 
-struct fwnode_handle *dev_fwnode(const struct device *dev)
+struct fwnode_handle *dev_fwnode(struct device *dev)
 {
 	return IS_ENABLED(CONFIG_OF) && dev->of_node ?
 		of_fwnode_handle(dev->of_node) : dev->fwnode;
@@ -48,14 +48,12 @@ bool fwnode_property_present(const struct fwnode_handle *fwnode,
 {
 	bool ret;
 
-	if (IS_ERR_OR_NULL(fwnode))
-		return false;
-
 	ret = fwnode_call_bool_op(fwnode, property_present, propname);
-	if (ret)
-		return ret;
-
-	return fwnode_call_bool_op(fwnode->secondary, property_present, propname);
+	if (ret == false && !IS_ERR_OR_NULL(fwnode) &&
+	    !IS_ERR_OR_NULL(fwnode->secondary))
+		ret = fwnode_call_bool_op(fwnode->secondary, property_present,
+					 propname);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(fwnode_property_present);
 
@@ -235,16 +233,15 @@ static int fwnode_property_read_int_array(const struct fwnode_handle *fwnode,
 {
 	int ret;
 
-	if (IS_ERR_OR_NULL(fwnode))
-		return -EINVAL;
-
 	ret = fwnode_call_int_op(fwnode, property_read_int_array, propname,
 				 elem_size, val, nval);
-	if (ret != -EINVAL)
-		return ret;
+	if (ret == -EINVAL && !IS_ERR_OR_NULL(fwnode) &&
+	    !IS_ERR_OR_NULL(fwnode->secondary))
+		ret = fwnode_call_int_op(
+			fwnode->secondary, property_read_int_array, propname,
+			elem_size, val, nval);
 
-	return fwnode_call_int_op(fwnode->secondary, property_read_int_array, propname,
-				  elem_size, val, nval);
+	return ret;
 }
 
 /**
@@ -375,16 +372,14 @@ int fwnode_property_read_string_array(const struct fwnode_handle *fwnode,
 {
 	int ret;
 
-	if (IS_ERR_OR_NULL(fwnode))
-		return -EINVAL;
-
 	ret = fwnode_call_int_op(fwnode, property_read_string_array, propname,
 				 val, nval);
-	if (ret != -EINVAL)
-		return ret;
-
-	return fwnode_call_int_op(fwnode->secondary, property_read_string_array, propname,
-				  val, nval);
+	if (ret == -EINVAL && !IS_ERR_OR_NULL(fwnode) &&
+	    !IS_ERR_OR_NULL(fwnode->secondary))
+		ret = fwnode_call_int_op(fwnode->secondary,
+					 property_read_string_array, propname,
+					 val, nval);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(fwnode_property_read_string_array);
 
@@ -484,20 +479,7 @@ int fwnode_property_get_reference_args(const struct fwnode_handle *fwnode,
 				       unsigned int nargs, unsigned int index,
 				       struct fwnode_reference_args *args)
 {
-	int ret;
-
-	if (IS_ERR_OR_NULL(fwnode))
-		return -ENOENT;
-
-	ret = fwnode_call_int_op(fwnode, get_reference_args, prop, nargs_prop,
-				 nargs, index, args);
-	if (ret == 0)
-		return ret;
-
-	if (IS_ERR_OR_NULL(fwnode->secondary))
-		return ret;
-
-	return fwnode_call_int_op(fwnode->secondary, get_reference_args, prop, nargs_prop,
+	return fwnode_call_int_op(fwnode, get_reference_args, prop, nargs_prop,
 				  nargs, index, args);
 }
 EXPORT_SYMBOL_GPL(fwnode_property_get_reference_args);
@@ -692,13 +674,12 @@ EXPORT_SYMBOL_GPL(fwnode_count_parents);
 struct fwnode_handle *fwnode_get_nth_parent(struct fwnode_handle *fwnode,
 					    unsigned int depth)
 {
+	unsigned int i;
+
 	fwnode_handle_get(fwnode);
 
-	do {
-		if (depth-- == 0)
-			break;
+	for (i = 0; i < depth && fwnode; i++)
 		fwnode = fwnode_get_next_parent(fwnode);
-	} while (fwnode);
 
 	return fwnode;
 }
@@ -717,17 +698,17 @@ EXPORT_SYMBOL_GPL(fwnode_get_nth_parent);
 bool fwnode_is_ancestor_of(struct fwnode_handle *test_ancestor,
 				  struct fwnode_handle *test_child)
 {
-	if (IS_ERR_OR_NULL(test_ancestor))
+	if (!test_ancestor)
 		return false;
 
 	fwnode_handle_get(test_child);
-	do {
+	while (test_child) {
 		if (test_child == test_ancestor) {
 			fwnode_handle_put(test_child);
 			return true;
 		}
 		test_child = fwnode_get_next_parent(test_child);
-	} while (test_child);
+	}
 	return false;
 }
 
@@ -740,31 +721,7 @@ struct fwnode_handle *
 fwnode_get_next_child_node(const struct fwnode_handle *fwnode,
 			   struct fwnode_handle *child)
 {
-	const struct fwnode_handle *parent;
-	struct fwnode_handle *child_parent __free(fwnode_handle) = NULL;
-	struct fwnode_handle *next;
-
-	/*
-	 * If this function is in a loop and the previous iteration returned
-	 * an child from fwnode->secondary, then we need to use the secondary
-	 * as parent rather than @fwnode.
-	 */
-	if (child) {
-		child_parent = fwnode_get_parent(child);
-		parent = child_parent;
-	} else {
-		parent = fwnode;
-	}
-	if (IS_ERR_OR_NULL(parent))
-		return NULL;
-
-	/* Try to find a child in primary fwnode */
-	next = fwnode_call_ptr_op(parent, get_next_child_node, child);
-	if (next)
-		return next;
-
-	/* When no more children in primary, continue with secondary */
-	return fwnode_get_next_child_node(parent->secondary, NULL);
+	return fwnode_call_ptr_op(fwnode, get_next_child_node, child);
 }
 EXPORT_SYMBOL_GPL(fwnode_get_next_child_node);
 
@@ -780,7 +737,7 @@ fwnode_get_next_available_child_node(const struct fwnode_handle *fwnode,
 {
 	struct fwnode_handle *next_child = child;
 
-	if (IS_ERR_OR_NULL(fwnode))
+	if (!fwnode)
 		return NULL;
 
 	do {
@@ -802,7 +759,24 @@ EXPORT_SYMBOL_GPL(fwnode_get_next_available_child_node);
 struct fwnode_handle *device_get_next_child_node(struct device *dev,
 						 struct fwnode_handle *child)
 {
-	return fwnode_get_next_child_node(dev_fwnode(dev), child);
+	struct acpi_device *adev = ACPI_COMPANION(dev);
+	struct fwnode_handle *fwnode = NULL, *next;
+
+	if (dev->of_node)
+		fwnode = of_fwnode_handle(dev->of_node);
+	else if (adev)
+		fwnode = acpi_fwnode_handle(adev);
+
+	/* Try to find a child in primary fwnode */
+	next = fwnode_get_next_child_node(fwnode, child);
+	if (next)
+		return next;
+
+	/* When no more children in primary, continue with secondary */
+	if (fwnode && !IS_ERR_OR_NULL(fwnode->secondary))
+		next = fwnode_get_next_child_node(fwnode->secondary, child);
+
+	return next;
 }
 EXPORT_SYMBOL_GPL(device_get_next_child_node);
 
@@ -869,9 +843,6 @@ EXPORT_SYMBOL_GPL(fwnode_handle_put);
  */
 bool fwnode_device_is_available(const struct fwnode_handle *fwnode)
 {
-	if (IS_ERR_OR_NULL(fwnode))
-		return false;
-
 	if (!fwnode_has_op(fwnode, device_is_available))
 		return true;
 
@@ -897,31 +868,28 @@ EXPORT_SYMBOL_GPL(device_get_child_node_count);
 
 bool device_dma_supported(struct device *dev)
 {
-	const struct fwnode_handle *fwnode = dev_fwnode(dev);
-
 	/* For DT, this is always supported.
 	 * For ACPI, this depends on CCA, which
 	 * is determined by the acpi_dma_supported().
 	 */
-	if (is_of_node(fwnode))
+	if (IS_ENABLED(CONFIG_OF) && dev->of_node)
 		return true;
 
-	return acpi_dma_supported(to_acpi_device_node(fwnode));
+	return acpi_dma_supported(ACPI_COMPANION(dev));
 }
 EXPORT_SYMBOL_GPL(device_dma_supported);
 
 enum dev_dma_attr device_get_dma_attr(struct device *dev)
 {
-	const struct fwnode_handle *fwnode = dev_fwnode(dev);
 	enum dev_dma_attr attr = DEV_DMA_NOT_SUPPORTED;
 
-	if (is_of_node(fwnode)) {
-		if (of_dma_is_coherent(to_of_node(fwnode)))
+	if (IS_ENABLED(CONFIG_OF) && dev->of_node) {
+		if (of_dma_is_coherent(dev->of_node))
 			attr = DEV_DMA_COHERENT;
 		else
 			attr = DEV_DMA_NON_COHERENT;
 	} else
-		attr = acpi_get_dma_attr(to_acpi_device_node(fwnode));
+		attr = acpi_get_dma_attr(ACPI_COMPANION(dev));
 
 	return attr;
 }
@@ -1039,13 +1007,14 @@ EXPORT_SYMBOL(device_get_mac_address);
  * Returns Linux IRQ number on success. Other values are determined
  * accordingly to acpi_/of_ irq_get() operation.
  */
-int fwnode_irq_get(const struct fwnode_handle *fwnode, unsigned int index)
+int fwnode_irq_get(struct fwnode_handle *fwnode, unsigned int index)
 {
+	struct device_node *of_node = to_of_node(fwnode);
 	struct resource res;
 	int ret;
 
-	if (is_of_node(fwnode))
-		return of_irq_get(to_of_node(fwnode), index);
+	if (IS_ENABLED(CONFIG_OF) && of_node)
+		return of_irq_get(of_node, index);
 
 	ret = acpi_irq_get(ACPI_HANDLE_FWNODE(fwnode), index, &res);
 	if (ret)
@@ -1054,35 +1023,6 @@ int fwnode_irq_get(const struct fwnode_handle *fwnode, unsigned int index)
 	return res.start;
 }
 EXPORT_SYMBOL(fwnode_irq_get);
-
-/**
- * fwnode_irq_get_byname - Get IRQ from a fwnode using its name
- * @fwnode:	Pointer to the firmware node
- * @name:	IRQ name
- *
- * Description:
- * Find a match to the string @name in the 'interrupt-names' string array
- * in _DSD for ACPI, or of_node for Device Tree. Then get the Linux IRQ
- * number of the IRQ resource corresponding to the index of the matched
- * string.
- *
- * Return:
- * Linux IRQ number on success, or negative errno otherwise.
- */
-int fwnode_irq_get_byname(const struct fwnode_handle *fwnode, const char *name)
-{
-	int index;
-
-	if (!name)
-		return -EINVAL;
-
-	index = fwnode_property_match_string(fwnode, "interrupt-names",  name);
-	if (index < 0)
-		return index;
-
-	return fwnode_irq_get(fwnode, index);
-}
-EXPORT_SYMBOL(fwnode_irq_get_byname);
 
 /**
  * fwnode_graph_get_next_endpoint - Get next endpoint firmware node
@@ -1096,32 +1036,7 @@ struct fwnode_handle *
 fwnode_graph_get_next_endpoint(const struct fwnode_handle *fwnode,
 			       struct fwnode_handle *prev)
 {
-	struct fwnode_handle *ep, *port_parent = NULL;
-	const struct fwnode_handle *parent;
-
-	/*
-	 * If this function is in a loop and the previous iteration returned
-	 * an endpoint from fwnode->secondary, then we need to use the secondary
-	 * as parent rather than @fwnode.
-	 */
-	if (prev) {
-		port_parent = fwnode_graph_get_port_parent(prev);
-		parent = port_parent;
-	} else {
-		parent = fwnode;
-	}
-	if (IS_ERR_OR_NULL(parent))
-		return NULL;
-
-	ep = fwnode_call_ptr_op(parent, graph_get_next_endpoint, prev);
-	if (ep)
-		goto out_put_port_parent;
-
-	ep = fwnode_graph_get_next_endpoint(parent->secondary, NULL);
-
-out_put_port_parent:
-	fwnode_handle_put(port_parent);
-	return ep;
+	return fwnode_call_ptr_op(fwnode, graph_get_next_endpoint, prev);
 }
 EXPORT_SYMBOL_GPL(fwnode_graph_get_next_endpoint);
 
@@ -1324,7 +1239,7 @@ int fwnode_graph_parse_endpoint(const struct fwnode_handle *fwnode,
 }
 EXPORT_SYMBOL(fwnode_graph_parse_endpoint);
 
-const void *device_get_match_data(const struct device *dev)
+const void *device_get_match_data(struct device *dev)
 {
 	return fwnode_call_ptr_op(dev_fwnode(dev), device_get_match_data, dev);
 }

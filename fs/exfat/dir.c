@@ -316,17 +316,11 @@ int exfat_alloc_new_dir(struct inode *inode, struct exfat_chain *clu)
 
 	exfat_chain_set(clu, EXFAT_EOF_CLUSTER, 0, ALLOC_NO_FAT_CHAIN);
 
-	ret = exfat_alloc_cluster(inode, 1, clu);
+	ret = exfat_alloc_cluster(inode, 1, clu, IS_DIRSYNC(inode));
 	if (ret)
 		return ret;
 
-	ret = exfat_zeroed_cluster(inode, clu->dir);
-	if (ret) {
-		exfat_free_cluster(inode, clu);
-		return ret;
-	}
-
-	return 0;
+	return exfat_zeroed_cluster(inode, clu->dir);
 }
 
 int exfat_calc_num_entries(struct exfat_uni_name *p_uniname)

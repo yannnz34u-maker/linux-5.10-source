@@ -1112,8 +1112,7 @@ static int add_new_ctl(struct usb_mixer_interface *mixer,
 
 	strlcpy(kctl->id.name, name, sizeof(kctl->id.name));
 
-	/* look_for_empty=false, as we want the fixed id.index as channel */
-	err = snd_usb_mixer_add_list(&elem->head, kctl, true, false);
+	err = snd_usb_mixer_add_control(&elem->head, kctl);
 	if (err < 0)
 		return err;
 

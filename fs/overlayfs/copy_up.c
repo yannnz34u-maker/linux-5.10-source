@@ -94,12 +94,8 @@ int ovl_copy_xattr(struct super_block *sb, struct dentry *old,
 		}
 retry:
 		size = vfs_getxattr(old, name, value, value_size);
-		if (size == -ERANGE) {
+		if (size == -ERANGE)
 			size = vfs_getxattr(old, name, NULL, 0);
-			/* Nothing was read into value, so it must not be used */
-			if (size >= 0 && size <= value_size)
-				size = -EIO;
-		}
 
 		if (size < 0) {
 			error = size;
@@ -626,10 +622,7 @@ static int ovl_copy_up_workdir(struct ovl_copy_up_ctx *c)
 	if (IS_ERR(upper))
 		goto cleanup;
 
-	/* The name may have been taken since lookup, never replace it */
-	err = -EEXIST;
-	if (d_is_negative(upper))
-		err = ovl_do_rename(wdir, temp, udir, upper, 0);
+	err = ovl_do_rename(wdir, temp, udir, upper, 0);
 	dput(upper);
 	if (err)
 		goto cleanup;
@@ -637,9 +630,9 @@ static int ovl_copy_up_workdir(struct ovl_copy_up_ctx *c)
 	if (!c->metacopy)
 		ovl_set_upperdata(d_inode(c->dentry));
 	inode = d_inode(c->dentry);
+	ovl_inode_update(inode, temp);
 	if (S_ISDIR(inode->i_mode))
 		ovl_set_flag(OVL_WHITEOUTS, inode);
-	ovl_inode_update(inode, temp);
 unlock:
 	unlock_rename(c->workdir, c->destdir);
 
@@ -716,7 +709,6 @@ static int ovl_do_copy_up(struct ovl_copy_up_ctx *c)
 {
 	int err;
 	struct ovl_fs *ofs = c->dentry->d_sb->s_fs_info;
-	struct name_snapshot name;
 	bool to_index = false;
 
 	/*
@@ -746,22 +738,12 @@ static int ovl_do_copy_up(struct ovl_copy_up_ctx *c)
 		return -EIO;
 	} else {
 		/*
-		 * ovl_copy_up_start() keeps ovl_rename() away from c->dentry,
-		 * because ovl_rename() calls ovl_copy_up() on source and target
-		 * dentry.  It does not stop d_splice_alias() from moving a
-		 * directory that a lookup found under another name after a
-		 * change to the lower layer.  That move frees an external name,
-		 * so take a snapshot.
-		 */
-		take_dentry_name_snapshot(&name, c->dentry);
-		c->destname = name.name;
-		/*
 		 * Mark parent "impure" because it may now contain non-pure
 		 * upper
 		 */
 		err = ovl_set_impure(c->parent, c->destdir);
 		if (err)
-			goto out;
+			return err;
 	}
 
 	/* Should we copyup with O_TMPFILE or with workdir? */
@@ -793,8 +775,6 @@ static int ovl_do_copy_up(struct ovl_copy_up_ctx *c)
 out:
 	if (to_index)
 		kfree(c->destname.name);
-	else
-		release_dentry_name_snapshot(&name);
 	return err;
 }
 
@@ -915,6 +895,7 @@ static int ovl_copy_up_one(struct dentry *parent, struct dentry *dentry,
 	if (parent) {
 		ovl_path_upper(parent, &parentpath);
 		ctx.destdir = parentpath.dentry;
+		ctx.destname = dentry->d_name;
 
 		err = vfs_getattr(&parentpath, &ctx.pstat,
 				  STATX_ATIME | STATX_MTIME,
@@ -991,7 +972,7 @@ static int ovl_copy_up_flags(struct dentry *dentry, int flags)
 		dput(parent);
 		dput(next);
 	}
-	revert_creds(old_cred);
+	ovl_revert_creds(dentry->d_sb, old_cred);
 
 	return err;
 }

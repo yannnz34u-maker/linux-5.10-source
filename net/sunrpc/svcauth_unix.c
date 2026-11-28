@@ -544,13 +544,6 @@ static int unix_gid_parse(struct cache_detail *cd,
 	if (ugp) {
 		struct cache_head *ch;
 		ug.h.flags = 0;
-		/*
-		 * mountd sends at least the user's primary group on
-		 * success, so an empty list can only mean the lookup
-		 * failed. Keep the credential's own groups instead.
-		 */
-		if (gids == 0)
-			set_bit(CACHE_NEGATIVE, &ug.h.flags);
 		ug.h.expiry_time = expiry;
 		ch = sunrpc_cache_update(cd,
 					 &ug.h, &ugp->h,
@@ -706,9 +699,8 @@ svcauth_unix_set_client(struct svc_rqst *rqstp)
 
 	rqstp->rq_client = NULL;
 	if (rqstp->rq_proc == 0)
-		goto out;
+		return SVC_OK;
 
-	rqstp->rq_auth_stat = rpc_autherr_badcred;
 	ipm = ip_map_cached_get(xprt);
 	if (ipm == NULL)
 		ipm = __ip_map_lookup(sn->ip_map_cache, rqstp->rq_server->sv_program->pg_class,
@@ -745,16 +737,13 @@ svcauth_unix_set_client(struct svc_rqst *rqstp)
 		put_group_info(cred->cr_group_info);
 		cred->cr_group_info = gi;
 	}
-
-out:
-	rqstp->rq_auth_stat = rpc_auth_ok;
 	return SVC_OK;
 }
 
 EXPORT_SYMBOL_GPL(svcauth_unix_set_client);
 
 static int
-svcauth_null_accept(struct svc_rqst *rqstp)
+svcauth_null_accept(struct svc_rqst *rqstp, __be32 *authp)
 {
 	struct kvec	*argv = &rqstp->rq_arg.head[0];
 	struct kvec	*resv = &rqstp->rq_res.head[0];
@@ -765,12 +754,12 @@ svcauth_null_accept(struct svc_rqst *rqstp)
 
 	if (svc_getu32(argv) != 0) {
 		dprintk("svc: bad null cred\n");
-		rqstp->rq_auth_stat = rpc_autherr_badcred;
+		*authp = rpc_autherr_badcred;
 		return SVC_DENIED;
 	}
 	if (svc_getu32(argv) != htonl(RPC_AUTH_NULL) || svc_getu32(argv) != 0) {
 		dprintk("svc: bad null verf\n");
-		rqstp->rq_auth_stat = rpc_autherr_badverf;
+		*authp = rpc_autherr_badverf;
 		return SVC_DENIED;
 	}
 
@@ -814,7 +803,7 @@ struct auth_ops svcauth_null = {
 
 
 static int
-svcauth_unix_accept(struct svc_rqst *rqstp)
+svcauth_unix_accept(struct svc_rqst *rqstp, __be32 *authp)
 {
 	struct kvec	*argv = &rqstp->rq_arg.head[0];
 	struct kvec	*resv = &rqstp->rq_res.head[0];
@@ -856,7 +845,7 @@ svcauth_unix_accept(struct svc_rqst *rqstp)
 	}
 	groups_sort(cred->cr_group_info);
 	if (svc_getu32(argv) != htonl(RPC_AUTH_NULL) || svc_getu32(argv) != 0) {
-		rqstp->rq_auth_stat = rpc_autherr_badverf;
+		*authp = rpc_autherr_badverf;
 		return SVC_DENIED;
 	}
 
@@ -868,7 +857,7 @@ svcauth_unix_accept(struct svc_rqst *rqstp)
 	return SVC_OK;
 
 badcred:
-	rqstp->rq_auth_stat = rpc_autherr_badcred;
+	*authp = rpc_autherr_badcred;
 	return SVC_DENIED;
 }
 

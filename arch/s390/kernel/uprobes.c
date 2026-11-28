@@ -253,7 +253,7 @@ static void sim_stor_event(struct pt_regs *regs, void *addr, int len)
 		return;
 	if (!(current->thread.per_user.control & PER_EVENT_STORE))
 		return;
-	if ((void *)current->thread.per_user.start > (addr + len - 1))
+	if ((void *)current->thread.per_user.start > (addr + len))
 		return;
 	if ((void *)current->thread.per_user.end < addr)
 		return;

@@ -748,7 +748,7 @@ err_bus:
 	unregister_chrdev_region(dax_devt, MINORMASK+1);
 err_chrdev:
 	dax_fs_exit();
-	return rc;
+	return 0;
 }
 
 static void __exit dax_core_exit(void)

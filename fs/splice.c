@@ -30,7 +30,6 @@
 #include <linux/export.h>
 #include <linux/syscalls.h>
 #include <linux/uio.h>
-#include <linux/fsnotify.h>
 #include <linux/security.h>
 #include <linux/gfp.h>
 #include <linux/socket.h>
@@ -327,7 +326,7 @@ ssize_t generic_file_splice_read(struct file *in, loff_t *ppos,
 
 	return ret;
 }
-EXPORT_SYMBOL(generic_file_splice_read);
+EXPORT_SYMBOL_NS(generic_file_splice_read, ANDROID_GKI_VFS_EXPORT_ONLY);
 
 const struct pipe_buf_operations default_pipe_buf_ops = {
 	.release	= generic_pipe_buf_release,
@@ -726,7 +725,7 @@ done:
 	return ret;
 }
 
-EXPORT_SYMBOL(iter_file_splice_write);
+EXPORT_SYMBOL_NS(iter_file_splice_write, ANDROID_GKI_VFS_EXPORT_ONLY);
 
 /**
  * generic_splice_sendpage - splice data from a pipe to a socket
@@ -775,15 +774,10 @@ static long do_splice_to(struct file *in, loff_t *ppos,
 			 struct pipe_inode_info *pipe, size_t len,
 			 unsigned int flags)
 {
-	unsigned int p_space;
 	int ret;
 
 	if (unlikely(!(in->f_mode & FMODE_READ)))
 		return -EBADF;
-
-	/* Don't try to read more the pipe has space for. */
-	p_space = pipe->max_usage - pipe_occupancy(pipe->head, pipe->tail);
-	len = min_t(size_t, len, p_space << PAGE_SHIFT);
 
 	ret = rw_verify_area(READ, in, ppos, len);
 	if (unlikely(ret < 0))
@@ -865,10 +859,15 @@ ssize_t splice_direct_to_actor(struct file *in, struct splice_desc *sd,
 	WARN_ON_ONCE(!pipe_empty(pipe->head, pipe->tail));
 
 	while (len) {
+		unsigned int p_space;
 		size_t read_len;
 		loff_t pos = sd->pos, prev_pos = pos;
 
-		ret = do_splice_to(in, &pos, pipe, len, flags);
+		/* Don't try to read more the pipe has space for. */
+		p_space = pipe->max_usage -
+			pipe_occupancy(pipe->head, pipe->tail);
+		read_len = min_t(size_t, len, p_space << PAGE_SHIFT);
+		ret = do_splice_to(in, &pos, pipe, read_len, flags);
 		if (unlikely(ret <= 0))
 			goto out_release;
 
@@ -1006,23 +1005,6 @@ static int splice_pipe_to_pipe(struct pipe_inode_info *ipipe,
 			       struct pipe_inode_info *opipe,
 			       size_t len, unsigned int flags);
 
-static long splice_file_to_pipe(struct file *in,
-			 struct pipe_inode_info *opipe,
-			 loff_t *offset,
-			 size_t len, unsigned int flags)
-{
-	long ret;
-
-	pipe_lock(opipe);
-	ret = wait_for_space(opipe, flags);
-	if (!ret)
-		ret = do_splice_to(in, offset, opipe, len, flags);
-	pipe_unlock(opipe);
-	if (ret > 0)
-		wakeup_pipe_readers(opipe);
-	return ret;
-}
-
 /*
  * Determine where to splice to/from.
  */
@@ -1052,8 +1034,10 @@ long do_splice(struct file *in, loff_t *off_in, struct file *out,
 		if ((in->f_flags | out->f_flags) & O_NONBLOCK)
 			flags |= SPLICE_F_NONBLOCK;
 
-		ret = splice_pipe_to_pipe(ipipe, opipe, len, flags);
-	} else if (ipipe) {
+		return splice_pipe_to_pipe(ipipe, opipe, len, flags);
+	}
+
+	if (ipipe) {
 		if (off_in)
 			return -ESPIPE;
 		if (off_out) {
@@ -1078,11 +1062,15 @@ long do_splice(struct file *in, loff_t *off_in, struct file *out,
 		ret = do_splice_from(ipipe, out, &offset, len, flags);
 		file_end_write(out);
 
-		if (off_out)
-			*off_out = offset;
-		else if (ret >= 0)
+		if (!off_out)
 			out->f_pos = offset;
-	} else if (opipe) {
+		else
+			*off_out = offset;
+
+		return ret;
+	}
+
+	if (opipe) {
 		if (off_out)
 			return -ESPIPE;
 		if (off_in) {
@@ -1096,27 +1084,29 @@ long do_splice(struct file *in, loff_t *off_in, struct file *out,
 		if (out->f_flags & O_NONBLOCK)
 			flags |= SPLICE_F_NONBLOCK;
 
-		ret = splice_file_to_pipe(in, opipe, &offset, len, flags);
+		pipe_lock(opipe);
+		ret = wait_for_space(opipe, flags);
+		if (!ret) {
+			unsigned int p_space;
 
-		if (off_in)
-			*off_in = offset;
-		else if (ret >= 0)
+			/* Don't try to read more the pipe has space for. */
+			p_space = opipe->max_usage - pipe_occupancy(opipe->head, opipe->tail);
+			len = min_t(size_t, len, p_space << PAGE_SHIFT);
+
+			ret = do_splice_to(in, &offset, opipe, len, flags);
+		}
+		pipe_unlock(opipe);
+		if (ret > 0)
+			wakeup_pipe_readers(opipe);
+		if (!off_in)
 			in->f_pos = offset;
-	} else {
-		ret = -EINVAL;
+		else
+			*off_in = offset;
+
+		return ret;
 	}
 
-	if (ret > 0) {
-		/*
-		 * Generate modify out before access in:
-		 * do_splice_from() may've already sent modify out,
-		 * and this ensures the events get merged.
-		 */
-		fsnotify_modify(out);
-		fsnotify_access(in);
-	}
-
-	return ret;
+	return -EINVAL;
 }
 
 static long __do_splice(struct file *in, loff_t __user *off_in,
@@ -1236,9 +1226,6 @@ static long vmsplice_to_user(struct file *file, struct iov_iter *iter,
 		pipe_unlock(pipe);
 	}
 
-	if (ret > 0)
-		fsnotify_access(file);
-
 	return ret;
 }
 
@@ -1266,10 +1253,8 @@ static long vmsplice_to_pipe(struct file *file, struct iov_iter *iter,
 	if (!ret)
 		ret = iter_to_pipe(iter, pipe, buf_flag);
 	pipe_unlock(pipe);
-	if (ret > 0) {
+	if (ret > 0)
 		wakeup_pipe_readers(pipe);
-		fsnotify_modify(file);
-	}
 	return ret;
 }
 
@@ -1592,15 +1577,6 @@ static int link_pipe(struct pipe_inode_info *ipipe,
 	unsigned int i_mask, o_mask;
 	int ret = 0;
 
-retry:
-	ret = ipipe_prep(ipipe, flags);
-	if (ret)
-		return ret;
-
-	ret = opipe_prep(opipe, flags);
-	if (ret)
-		return ret;
-
 	/*
 	 * Potential ABBA deadlock, work around it by ordering lock
 	 * grabbing by pipe info address. Otherwise two different processes
@@ -1624,32 +1600,13 @@ retry:
 		i_head = ipipe->head;
 		o_tail = opipe->tail;
 
-		if (pipe_empty(i_head, i_tail) && !ipipe->writers)
-			break;
-
 		/*
 		 * If we have iterated all input buffers or run out of
 		 * output room, break.
 		 */
 		if (pipe_empty(i_head, i_tail) ||
-		    pipe_full(o_head, o_tail, opipe->max_usage)) {
-			if (ret)
-				break;
-
-			if (flags & SPLICE_F_NONBLOCK) {
-				ret = -EAGAIN;
-				break;
-			}
-
-			/*
-			 * We raced with another reader/writer and haven't
-			 * linked any buffers. A zero return value means EOF,
-			 * so retry instead.
-			 */
-			pipe_unlock(ipipe);
-			pipe_unlock(opipe);
-			goto retry;
-		}
+		    pipe_full(o_head, o_tail, opipe->max_usage))
+			break;
 
 		ibuf = &ipipe->bufs[i_tail & i_mask];
 		obuf = &opipe->bufs[o_head & o_mask];
@@ -1719,12 +1676,16 @@ long do_tee(struct file *in, struct file *out, size_t len, unsigned int flags)
 		if ((in->f_flags | out->f_flags) & O_NONBLOCK)
 			flags |= SPLICE_F_NONBLOCK;
 
-		ret = link_pipe(ipipe, opipe, len, flags);
-	}
-
-	if (ret > 0) {
-		fsnotify_access(in);
-		fsnotify_modify(out);
+		/*
+		 * Keep going, unless we encounter an error. The ipipe/opipe
+		 * ordering doesn't really matter.
+		 */
+		ret = ipipe_prep(ipipe, flags);
+		if (!ret) {
+			ret = opipe_prep(opipe, flags);
+			if (!ret)
+				ret = link_pipe(ipipe, opipe, len, flags);
+		}
 	}
 
 	return ret;

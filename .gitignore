@@ -41,11 +41,13 @@
 *.so.dbg
 *.su
 *.symtypes
+*.symversions
 *.tab.[ch]
 *.tar
 *.xz
 *.zst
 Module.symvers
+modules.builtin
 modules.order
 
 #
@@ -61,7 +63,7 @@ modules.order
 /vmlinux-gdb.py
 /vmlinuz
 /System.map
-/modules.builtin
+/Module.markers
 /modules.builtin.modinfo
 /modules.nsdeps
 
