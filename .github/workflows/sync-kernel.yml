@@ -1,0 +1,68 @@
+
+name: Sync Linux Kernel 5.10 Latest
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync Kernel Source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git rsync
+
+      - name: Clone latest Linux 5.10 stable
+        run: |
+          git clone \
+            --depth=1 \
+            --single-branch \
+            --branch linux-5.10.y \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+            /tmp/linux-5.10
+
+          cd /tmp/linux-5.10
+
+          echo "Kernel version:"
+          make kernelversion
+
+          echo "Source commit:"
+          git log -1 --oneline
+
+      - name: Copy source into repository
+        run: |
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            /tmp/linux-5.10/ ./
+
+      - name: Commit and push source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Source is already up to date"
+            exit 0
+          fi
+
+          git commit -m "Sync latest Linux 5.10 stable source"
+          git push origin main
+
+
+
