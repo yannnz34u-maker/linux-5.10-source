@@ -4,180 +4,451 @@ name: Wowo-Quantum - Android 12 GKI 5.10
 on:
   workflow_dispatch:
     inputs:
-      bore_patch_url:
-        description: "Direct URL patch BORE yang sudah di-port untuk kernel 5.10"
-        type: string
+      compiler:
+        description: "Select Clang toolchain"
+        type: choice
         required: true
+        default: aosp-clang-r614150
+        options:
+          - google
+          - aosp-clang-r614150
+          - llvm-23.1.4
+          - neutron-06092026
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Wowo-Quantum GKI 5.10 + BORE
+    name: Wowo-Quantum Android 12 GKI 5.10 + AnyKernel3
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
-      KBUILD_BUILD_USER: userbuild 
-      KBUILD_BUILD_HOST: yannz34u
-      LOCALVERSION: "-wowo-quantum"
-      ARCH: arm64
-      SUBARCH: arm64
+      KBUILD_BUILD_USER: userbuild
+      KBUILD_BUILD_HOST: yannn34u
 
     steps:
-      - name: Checkout kernel source
+      - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
+          repository: yannnz34u-maker/linux-5.10-source
           ref: main
-          fetch-depth: 1
+          fetch-depth: 0
+          path: kernel
 
-      - name: Install build dependencies
+      - name: Disable Automatic Git Kernel Suffix
+        shell: bash
         run: |
+          set -euo pipefail
+          cd kernel
+          : > .scmversion
+          echo "===== SCM VERSION ====="
+          ls -l .scmversion
+
+      - name: Verify Kernel Source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+
+          echo "===== REPOSITORY ====="
+          git remote -v
+
+          echo "===== BRANCH ====="
+          git branch --show-current
+
+          echo "===== COMMIT ====="
+          git log -1 --oneline
+
+          echo "===== KERNEL VERSION ====="
+          VERSION="$(make -s kernelversion)"
+          echo "$VERSION"
+
+          if [[ "$VERSION" != 5.10.* ]]; then
+            echo "::error::Expected Android 12 kernel 5.10.x, found $VERSION"
+            exit 1
+          fi
+
+          test -f Makefile
+          test -d arch/arm64
+          test -d scripts
+
+          echo "Kernel source verified: $VERSION"
+
+      - name: Install Build Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential \
-            flex git curl wget \
-            libssl-dev libelf-dev \
-            libncurses-dev \
-            python3 python3-pip \
-            rsync unzip zip \
-            pahole cpio
+            bc bison build-essential flex git curl wget \
+            zip unzip jq libssl-dev libelf-dev libncurses-dev \
+            python3 python3-pip pahole lz4 zstd \
+            device-tree-compiler rsync ccache xz-utils
 
-      - name: Get latest AOSP Clang
+      - name: Download Selected Clang Toolchain
+        shell: bash
+        env:
+          SELECTED_COMPILER: ${{ inputs.compiler }}
         run: |
-          set -e
+          set -euo pipefail
 
-          git clone --depth=1 --filter=blob:none \
-            --branch main \
-            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-            toolchain
+          CLANG_DIR="$RUNNER_TEMP/clang-toolchain"
+          mkdir -p "$CLANG_DIR"
 
-          cd toolchain
+          case "$SELECTED_COMPILER" in
+            google)
+              echo "Selected: Google Android 14 Clang r487747c"
 
-          CLANG_DIR="$(git ls-tree --name-only HEAD \
-            | grep '^clang-r' \
-            | sort -V \
-            | tail -n 1)"
+              CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz"
 
-          if [ -z "$CLANG_DIR" ]; then
-            echo "ERROR: AOSP Clang directory not found"
+              curl -fL --retry 5 "$CLANG_URL" \
+                -o "$RUNNER_TEMP/google-clang.tar.gz"
+
+              tar -xzf "$RUNNER_TEMP/google-clang.tar.gz" \
+                -C "$CLANG_DIR"
+              ;;
+
+            aosp-clang-r614150)
+              echo "Selected: AOSP Clang r614150"
+
+              AOSP_CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+
+              curl -fL --retry 5 "$AOSP_CLANG_URL" \
+                -o "$RUNNER_TEMP/aosp-clang-r614150.tar.gz"
+
+              tar -xzf "$RUNNER_TEMP/aosp-clang-r614150.tar.gz" \
+                -C "$CLANG_DIR"
+              ;;
+
+            llvm-23.1.4)
+              echo "Selected: Official LLVM/Clang 23.1.4"
+
+              LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-Linux-X64.tar.xz"
+
+              curl -fL --retry 5 "$LLVM_URL" \
+                -o "$RUNNER_TEMP/llvm-23.1.4.tar.xz"
+
+              tar -xJf "$RUNNER_TEMP/llvm-23.1.4.tar.xz" \
+                -C "$CLANG_DIR"
+              ;;
+
+            neutron-06092026)
+              echo "Selected: Neutron Clang build 06092026"
+
+              API_URL="https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/tags/06092026"
+
+              curl -fL --retry 5 \
+                -H "Accept: application/vnd.github+json" \
+                "$API_URL" \
+                -o "$RUNNER_TEMP/neutron-release.json"
+
+              ASSET_NAME="$(jq -r '
+                [.assets[]
+                 | select(.size > 10000000)
+                 | select(.name | test("\\.(tar\\.xz|tar\\.gz|tar\\.zst|tgz|txz|zip)$"; "i"))
+                 | select(.name | test("source"; "i") | not)]
+                | sort_by(.size)
+                | last
+                | .name // empty
+              ' "$RUNNER_TEMP/neutron-release.json")"
+
+              ASSET_URL="$(jq -r --arg name "$ASSET_NAME" '
+                .assets[]
+                | select(.name == $name)
+                | .browser_download_url
+              ' "$RUNNER_TEMP/neutron-release.json")"
+
+              if [ -z "$ASSET_NAME" ] || [ -z "$ASSET_URL" ]; then
+                echo "::error::Could not identify Neutron compiler archive in release 06092026"
+
+                jq -r '.assets[] | [.name, .size, .browser_download_url] | @tsv' \
+                  "$RUNNER_TEMP/neutron-release.json"
+
+                exit 1
+              fi
+
+              echo "Neutron asset: $ASSET_NAME"
+
+              curl -fL --retry 5 "$ASSET_URL" \
+                -o "$RUNNER_TEMP/neutron-toolchain"
+
+              case "$ASSET_NAME" in
+                *.tar.xz|*.txz)
+                  tar -xJf "$RUNNER_TEMP/neutron-toolchain" \
+                    -C "$CLANG_DIR"
+                  ;;
+                *.tar.gz|*.tgz)
+                  tar -xzf "$RUNNER_TEMP/neutron-toolchain" \
+                    -C "$CLANG_DIR"
+                  ;;
+                *.tar.zst)
+                  tar --zstd -xf "$RUNNER_TEMP/neutron-toolchain" \
+                    -C "$CLANG_DIR"
+                  ;;
+                *.zip)
+                  unzip -q "$RUNNER_TEMP/neutron-toolchain" \
+                    -d "$CLANG_DIR"
+                  ;;
+                *)
+                  echo "::error::Unsupported Neutron archive format: $ASSET_NAME"
+                  exit 1
+                  ;;
+              esac
+              ;;
+
+            *)
+              echo "::error::Unknown compiler selection: $SELECTED_COMPILER"
+              exit 1
+              ;;
+          esac
+
+          CLANG_PATH="$(find "$CLANG_DIR" \
+            \( -type f -o -type l \) \
+            -name clang -print -quit)"
+
+          if [ -z "$CLANG_PATH" ]; then
+            echo "::error::clang executable not found"
+            find "$CLANG_DIR" -maxdepth 5 -name 'clang*' -print | head -50
             exit 1
           fi
 
-          echo "Selected AOSP Clang: $CLANG_DIR"
+          CLANG_BIN="$(dirname "$CLANG_PATH")"
 
-          git sparse-checkout init --cone
-          git sparse-checkout set "$CLANG_DIR"
-          git checkout
+          if [ ! -x "$CLANG_BIN/clang" ]; then
+            echo "::error::clang is not executable"
+            exit 1
+          fi
 
-          echo "$GITHUB_WORKSPACE/toolchain/$CLANG_DIR/bin" \
-            >> "$GITHUB_PATH"
+          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy; do
+            if [ ! -x "$CLANG_BIN/$tool" ]; then
+              echo "::error::Required tool missing: $CLANG_BIN/$tool"
+              exit 1
+            fi
+          done
 
-          echo "CLANG_DIR=$GITHUB_WORKSPACE/toolchain/$CLANG_DIR" \
-            >> "$GITHUB_ENV"
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
 
-      - name: Check Clang
+      - name: Verify Selected Clang
+        shell: bash
         run: |
+          set -euo pipefail
+
+          echo "===== CLANG ====="
           clang --version
+
+          echo "===== LLD ====="
           ld.lld --version
 
-      - name: Download BORE 5.10 patch
-        env:
-          BORE_PATCH_URL: ${{ inputs.bore_patch_url }}
-        run: |
-          set -e
+          echo "===== LLVM AR ====="
+          llvm-ar --version
 
-          if [ -z "$BORE_PATCH_URL" ]; then
-            echo "ERROR: BORE 5.10 patch URL is required"
+          llvm-objcopy --version
+
+      - name: Configure GKI Defconfig
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+
+          rm -f localversion localversion.*
+          : > .scmversion
+
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            gki_defconfig
+
+          echo "===== CONFIGURE LOCALVERSION AND THINLTO ====="
+
+          ./scripts/config --file out/.config \
+            --set-str LOCALVERSION "" \
+            -d LOCALVERSION_AUTO \
+            -e LTO_CLANG \
+            -e LTO_CLANG_THIN \
+            -d LTO_NONE \
+            -d LTO_CLANG_FULL
+
+          make O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            LOCALVERSION=-Wowo-Quantum \
+            olddefconfig
+
+          echo "===== CONFIG CHECK ====="
+
+          grep -E \
+            'CONFIG_LOCALVERSION=|CONFIG_LOCALVERSION_AUTO|CONFIG_LTO_CLANG|CONFIG_LTO_CLANG_THIN|CONFIG_LTO_NONE' \
+            out/.config || true
+
+          echo "===== VERIFY KERNEL RELEASE ====="
+
+          VERSION="$(make -s kernelversion)"
+
+          RELEASE="$(make -s O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            LOCALVERSION=-Wowo-Quantum \
+            kernelrelease)"
+
+          EXPECTED_RELEASE="${VERSION}-Wowo-Quantum"
+
+          echo "Kernel release: $RELEASE"
+
+          if [[ "$VERSION" != 5.10.* ]]; then
+            echo "::error::Expected kernel 5.10.x, found $VERSION"
             exit 1
           fi
 
-          curl -fL "$BORE_PATCH_URL" -o bore-5.10.patch
-
-          if ! grep -q '^diff --git ' bore-5.10.patch; then
-            echo "ERROR: URL did not return a valid git patch"
+          if [ "$RELEASE" != "$EXPECTED_RELEASE" ]; then
+            echo "::error::Unexpected kernel release: $RELEASE"
             exit 1
           fi
 
-      - name: Apply BORE patch
+      - name: Compile Kernel Image and Modules
+        shell: bash
         run: |
-          set -e
-
-          git apply --check bore-5.10.patch
-          git apply bore-5.10.patch
-
-          echo "BORE patch applied successfully"
-
-      - name: Configure kernel
-        run: |
-          set -e
-
-          make O=out gki_defconfig
-
-          scripts/config --file out/.config \
-            --enable SCHED_BORE
-
-          scripts/config --file out/.config \
-            --enable BORE
-
-          make O=out olddefconfig
-
-          grep -E 'CONFIG_(SCHED_BORE|BORE)=' out/.config \
-            || true
-
-      - name: Build kernel
-        run: |
-          set -e
+          set -euo pipefail
+          cd kernel
+          : > .scmversion
 
           make -j"$(nproc)" \
             O=out \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            Image
+            LOCALVERSION=-Wowo-Quantum \
+            Image modules
 
-          make -j"$(nproc)" \
-            O=out \
+          IMAGE="out/arch/arm64/boot/Image"
+
+          if [ ! -s "$IMAGE" ]; then
+            echo "::error::Kernel Image was not generated"
+            exit 1
+          fi
+
+          echo "===== IMAGE SIZE ====="
+          ls -lh "$IMAGE"
+
+          VERSION="$(make -s kernelversion)"
+
+          RELEASE="$(make -s O=out \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            modules
+            LOCALVERSION=-Wowo-Quantum \
+            kernelrelease)"
 
-      - name: Prepare AnyKernel3
+          EXPECTED_RELEASE="${VERSION}-Wowo-Quantum"
+
+          echo "Kernel release: $RELEASE"
+
+          if [[ "$VERSION" != 5.10.* ]]; then
+            echo "::error::Expected kernel 5.10.x, found $VERSION"
+            exit 1
+          fi
+
+          if [ "$RELEASE" != "$EXPECTED_RELEASE" ]; then
+            echo "::error::Kernel release mismatch: $RELEASE"
+            exit 1
+          fi
+
+      - name: Clone AnyKernel3
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           git clone --depth=1 \
-            https://github.com/osm0sis/AnyKernel3 \
+            https://github.com/osm0sis/AnyKernel3.git \
             AnyKernel3
 
-          cp out/arch/arm64/boot/Image \
-            AnyKernel3/
+      - name: Prepare AnyKernel3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
 
-          if [ -d out/lib/modules ]; then
-            mkdir -p AnyKernel3/modules
-            cp -r out/lib/modules/* \
-              AnyKernel3/modules/
-          fi
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
 
-          sed -i \
-            's/### KERNEL NAME ###/Wowo-Quantum/' \
-            AnyKernel3/anykernel.sh || true
+          cat > AnyKernel3/anykernel.sh <<'AK3EOF'
+          properties() { '
+          kernel.string=Wowo-Quantum Android 12 GKI 5.10
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          supported.versions=
+          '; }
 
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print ''
+          ui_print '   _____                      _                 _ '
+          ui_print '  /  _  \  _   _   __ _  _ __ | |_  _   _  _ __ | |'
+          ui_print '  | | | | | | | | / _` ||  _ \| __|| | | ||  _ \| |'
+          ui_print '  | |_| | | |_| || (_| || | | | |_ | |_| || | | | |'
+          ui_print '  \_____/  \__,_| \__,_||_| |_|\__| \__,_||_| |_|_|'
+          ui_print ''
+          ui_print '       __      __  ____  __        _____  _____'
+          ui_print '       \ \    / / / __ \ \ \      / / _ \|_   _|'
+          ui_print '        \ \  / / | |  | | \ \ /\ / / | | | | |'
+          ui_print '         \ \/ /  | |  | |  \ V  V /| |_| | | |'
+          ui_print '          \__/    \____/    \_/\_/  \___/  |_|'
+          ui_print ''
+          ui_print '  -----------------------------------------------'
+          ui_print '     QUANTUM wowoLTS | ANDROID 12 | GKI 5.10'
+          ui_print '  -----------------------------------------------'
+          ui_print ''
+
+          split_boot;
+          flash_boot;
+
+          ui_print ''
+          ui_print '  ========================================='
+          ui_print '              BOOOOM!!!'
+          ui_print '               COOL YOU'
+          ui_print '  ========================================='
+          ui_print ''
+          ui_print '       QUANTUM wowoLTS'
+          ui_print '       KERNEL FLASH SUCCESSFUL'
+          ui_print '  ========================================='
+          ui_print ''
+          AK3EOF
+
+      - name: Pack AnyKernel3 ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
           cd AnyKernel3
-          zip -r9 "../Wowo-Quantum-GKI-5.10-BORE.zip" .
 
-      - name: Upload kernel artifacts
+          zip -r9 \
+            ../release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip . \
+            -x '.git/*' \
+            -x 'README.md' \
+            -x '*placeholder*'
+
+          test -s ../release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip
+
+      - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-GKI-5.10-BORE
+          name: Wowo-Quantum-Android12-GKI-5.10
           path: |
-            out/arch/arm64/boot/Image
-            out/arch/arm64/boot/Image.gz
-            out/arch/arm64/boot/Image.lz4
-            Wowo-Quantum-GKI-5.10-BORE.zip
-          if-no-files-found: warn
-          compression-level: 9
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/vmlinux
+            release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip
+          retention-days: 14
