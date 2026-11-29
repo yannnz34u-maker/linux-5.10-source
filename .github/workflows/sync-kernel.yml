@@ -40,9 +40,9 @@ jobs:
 
     steps:
       # --------------------------------------------------
-      # 1. Checkout workflow repository
+      # 1. Checkout Kernel Source
       # --------------------------------------------------
-      - name: Checkout Workflow Repository
+      - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
           repository: yannnz34u-maker/linux-5.10-source
@@ -51,9 +51,9 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 2. Detect kernel source directory
+      # 2. Detect Kernel Directory
       # --------------------------------------------------
-      - name: Detect Kernel Source
+      - name: Detect Kernel Directory
         shell: bash
         run: |
           set -euo pipefail
@@ -68,7 +68,7 @@ jobs:
           else
             KERNEL_DIR="$(find "$PWD" \
               -mindepth 2 \
-              -maxdepth 4 \
+              -maxdepth 5 \
               -name Makefile \
               -print \
               -quit | xargs -r dirname)"
@@ -86,7 +86,7 @@ jobs:
           echo "$KERNEL_DIR"
 
       # --------------------------------------------------
-      # 3. Verify kernel version
+      # 3. Verify Kernel Version
       # --------------------------------------------------
       - name: Verify Kernel Version
         shell: bash
@@ -112,7 +112,7 @@ jobs:
           echo "Kernel version verified."
 
       # --------------------------------------------------
-      # 4. Install build dependencies
+      # 4. Install Dependencies
       # --------------------------------------------------
       - name: Install Build Dependencies
         shell: bash
@@ -145,7 +145,7 @@ jobs:
             gcc-arm-linux-gnueabi
 
       # --------------------------------------------------
-      # 5. Download official Android 12 Clang
+      # 5. Download AOSP Clang
       # --------------------------------------------------
       - name: Download AOSP Clang 12
         shell: bash
@@ -153,12 +153,13 @@ jobs:
           set -euo pipefail
 
           TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
+
           mkdir -p "$TOOLCHAIN_DIR"
           cd "$TOOLCHAIN_DIR"
 
           CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
 
-          echo "Downloading:"
+          echo "Downloading AOSP Clang:"
           echo "$CLANG_URL"
 
           curl -L --fail --retry 5 \
@@ -177,7 +178,7 @@ jobs:
           echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
 
       # --------------------------------------------------
-      # 6. Verify compiler and LLVM tools
+      # 6. Verify Compiler
       # --------------------------------------------------
       - name: Verify AOSP Clang
         shell: bash
@@ -187,8 +188,10 @@ jobs:
           echo "===== CLANG ====="
           clang --version
 
-          echo "===== LLVM ====="
+          echo "===== LLVM AR ====="
           llvm-ar --version
+
+          echo "===== LLVM NM ====="
           llvm-nm --version
 
           echo "===== LLD ====="
@@ -199,24 +202,24 @@ jobs:
           command -v ld.lld
 
       # --------------------------------------------------
-      # 7. Verify optimization toolchain
+      # 7. Verify Optimization Tools
       # --------------------------------------------------
       - name: Verify Optimization Tools
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "===== CLANG OPTIMIZATION SUPPORT ====="
+          echo "===== CLANG OPTIMIZATION ====="
           clang -### -O2 -c -x c /dev/null 2>&1 | head -30
 
-          echo "===== CPU BUILD THREADS ====="
+          echo "===== BUILD THREADS ====="
           nproc
 
           echo "===== LLVM IAS ====="
           clang --version
 
       # --------------------------------------------------
-      # 8. Configure GKI defconfig
+      # 8. Configure GKI Defconfig
       # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
@@ -232,7 +235,7 @@ jobs:
 
           CONFIG_FILE="out/.config"
 
-          # Performance-oriented kernel configuration
+          # Performance optimization
           if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
@@ -245,7 +248,7 @@ jobs:
               -d CC_OPTIMIZE_FOR_SIZE
           fi
 
-          # Enable ThinLTO only when supported by this source
+          # ThinLTO optimization
           if grep -Rqs '^config LTO_CLANG_THIN' \
             arch/Kconfig init/Kconfig; then
 
@@ -257,10 +260,10 @@ jobs:
 
             echo "ThinLTO requested."
           else
-            echo "::warning::ThinLTO option not found in kernel source"
+            echo "::warning::ThinLTO option not found"
           fi
 
-          # Preserve stack protection
+          # Keep kernel stack protection
           if grep -Rqs '^config STACKPROTECTOR' \
             arch/Kconfig security/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
@@ -273,12 +276,10 @@ jobs:
               -e STACKPROTECTOR_STRONG
           fi
 
-          # Do not force unsupported PGO / BOLT / MLGO flags.
-          # Kernel compiler uses its supported default optimization flags.
-
+          # Apply final Kconfig dependencies
           make $MAKE_FLAGS olddefconfig
 
-          echo "===== FINAL KERNEL CONFIG ====="
+          echo "===== FINAL CONFIG ====="
 
           grep -E \
             'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=' \
@@ -287,11 +288,11 @@ jobs:
           if grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE"; then
             echo "ThinLTO: enabled"
           else
-            echo "::warning::ThinLTO is not enabled by final Kconfig"
+            echo "::warning::ThinLTO disabled by Kconfig"
           fi
 
       # --------------------------------------------------
-      # 9. Build kernel Image and modules
+      # 9. Build Kernel
       # --------------------------------------------------
       - name: Build Wowo-Quantum Kernel
         shell: bash
@@ -311,7 +312,7 @@ jobs:
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       # --------------------------------------------------
-      # 10. Verify build output
+      # 10. Verify Kernel Output
       # --------------------------------------------------
       - name: Verify Kernel Output
         shell: bash
@@ -320,19 +321,21 @@ jobs:
 
           cd "$KERNEL_DIR"
 
-          if [[ ! -f out/arch/arm64/boot/Image ]]; then
+          IMAGE="out/arch/arm64/boot/Image"
+
+          if [[ ! -f "$IMAGE" ]]; then
             echo "::error::Kernel Image not found"
             exit 1
           fi
 
-          echo "===== IMAGE INFORMATION ====="
-          ls -lh out/arch/arm64/boot/Image
-          file out/arch/arm64/boot/Image
+          echo "===== IMAGE ====="
+          ls -lh "$IMAGE"
+          file "$IMAGE"
 
-          echo "===== MODULE INFORMATION ====="
+          echo "===== MODULES ====="
           find out -type f -name '*.ko' | head -50 || true
 
-          echo "===== KERNEL CONFIG ====="
+          cp "$IMAGE" "$GITHUB_WORKSPACE/Image"
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
 
       # --------------------------------------------------
@@ -347,54 +350,74 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 12. Package AnyKernel3
+      # 12. Install Your AnyKernel3 Script
       # --------------------------------------------------
-      - name: Package Wowo-Quantum AnyKernel3
+      - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
         run: |
           set -euo pipefail
 
-          cd "$GITHUB_WORKSPACE"
-
           AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
-          IMAGE="$KERNEL_DIR/out/arch/arm64/boot/Image"
 
-          cp "$IMAGE" "$AK3_DIR/Image"
+          cp "$GITHUB_WORKSPACE/Image" "$AK3_DIR/Image"
 
           cd "$AK3_DIR"
 
-          # Device compatibility identifiers
-          sed -i \
-            's/^device.name1=.*/device.name1=malachite/' \
-            anykernel.sh
+          cat > anykernel.sh <<'AK3EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Wowo-Quantum Android 12 GKI 5.10
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
 
-          sed -i \
-            's/^device.name2=.*/device.name2=missi/' \
-            anykernel.sh
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
-          # Kernel package settings
-          sed -i \
-            's/^BLOCK=.*/BLOCK=boot/' \
-            anykernel.sh
+          . tools/ak3-core.sh;
 
-          sed -i \
-            's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto/' \
-            anykernel.sh
+          ui_print ' ';
+          ui_print '  -----------------------------------------------';
+          ui_print '     QUANTUM wowoLTS | ANDROID 12 | GKI 5.10';
+          ui_print '  -----------------------------------------------';
+          ui_print ' ';
 
-          sed -i \
-            's/^RAMDISK_COMPRESSION=.*/RAMDISK_COMPRESSION=auto/' \
-            anykernel.sh
+          split_boot;
+          flash_boot;
 
-          sed -i \
-            's/^PATCH_VBMETA_FLAG=.*/PATCH_VBMETA_FLAG=auto/' \
-            anykernel.sh
+          ui_print ' ';
+          ui_print '       QUANTUM wowoLTS';
+          ui_print '       KERNEL FLASH SUCCESSFUL';
+          ui_print ' ';
+          AK3EOF
 
-          # Wowo-Quantum banner
-          sed -i \
-            's/^ui_print ".*"/ui_print "QUANTUM wowoLTS | ANDROID 12 | GKI 5.10"/' \
-            anykernel.sh || true
+          echo "===== ANYKERNEL3 SCRIPT ====="
+          cat anykernel.sh
 
-          ZIP_NAME="Wowo-Quantum-Malachite-Android12-GKI-5.10.272.zip"
+      # --------------------------------------------------
+      # 13. Package Universal ZIP
+      # --------------------------------------------------
+      - name: Package Wowo-Quantum Universal ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+
+          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272.zip"
 
           zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
             -x '.git/*' \
@@ -402,33 +425,33 @@ jobs:
 
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
-          echo "===== ANYKERNEL3 PACKAGE ====="
+          echo "===== ZIP PACKAGE ====="
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
       # --------------------------------------------------
-      # 13. Upload AnyKernel3 ZIP
+      # 14. Upload AnyKernel3 ZIP
       # --------------------------------------------------
-      - name: Upload Wowo-Quantum ZIP
+      - name: Upload Wowo-Quantum Universal ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Malachite-Android12-GKI-5.10.272
-          path: Wowo-Quantum-Malachite-Android12-GKI-5.10.272.zip
+          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272
+          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272.zip
           if-no-files-found: error
           compression-level: 0
 
       # --------------------------------------------------
-      # 14. Upload kernel Image
+      # 15. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
         with:
           name: Wowo-Quantum-Kernel-Image-5.10.272
-          path: kernel-source/**/out/arch/arm64/boot/Image
+          path: Image
           if-no-files-found: error
           compression-level: 0
 
       # --------------------------------------------------
-      # 15. Upload kernel config
+      # 16. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         uses: actions/upload-artifact@v4
@@ -438,7 +461,7 @@ jobs:
           if-no-files-found: error
 
       # --------------------------------------------------
-      # 16. Upload build log
+      # 17. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
