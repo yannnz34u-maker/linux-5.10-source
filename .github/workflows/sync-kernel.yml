@@ -1,7 +1,20 @@
+
 name: Wowo-Quantum - Android 12 GKI 5.10
 
 on:
   workflow_dispatch:
+    inputs:
+      clang_version:
+        description: "Pilih versi AOSP Clang resmi"
+        type: choice
+        required: true
+        default: r614150
+        options:
+          - r614150
+          - r596125
+          - r547379
+          - r522817
+          - r510928
 
 permissions:
   contents: read
@@ -16,10 +29,8 @@ jobs:
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
 
-      # AOSP Clang resmi (prebuilt) -> ganti versi di sini kalau perlu
-      # Urutan turun kalau kernel 5.10 error dengan clang terlalu baru:
-      # r614150 (terbaru) > r596125 > r547379 (Android 16) > r522817 > r510928
-      CLANG_VERSION: r614150
+      CLANG_VERSION: ${{ inputs.clang_version }}
+
       CLANG_BRANCHES: >-
         main-kernel-build-2026
         main-kernel-build-2025
@@ -27,11 +38,15 @@ jobs:
         mirror-goog-main-llvm-toolchain-source
         master
 
-      # Clang baru jauh lebih ketat di kernel 5.10 -> jangan jadikan warning sebagai error.
-      # Sengaja lewat env (bukan MAKE_FLAGS) karena $MAKE_FLAGS di-expand tanpa quote
-      # sehingga nilai berspasi akan pecah jadi beberapa argumen.
-      KCFLAGS: -Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-function-pointer-types
-      # Semua `make` pakai flag yang SAMA (config bergantung pada env ini)
+      KCFLAGS: >-
+        -Wno-error
+        -Wno-unused-but-set-variable
+        -Wno-unused-variable
+        -Wno-implicit-function-declaration
+        -Wno-implicit-int
+        -Wno-int-conversion
+        -Wno-incompatible-function-pointer-types
+
       MAKE_FLAGS: >-
         O=out
         ARCH=arm64
@@ -98,7 +113,7 @@ jobs:
           test -f scripts/config
 
           if [ ! -f arch/arm64/configs/gki_defconfig ]; then
-            echo "::error::arch/arm64/configs/gki_defconfig tidak ada (source ini bukan Android common kernel / GKI?)"
+            echo "::error::gki_defconfig tidak ditemukan"
             ls arch/arm64/configs/ || true
             exit 1
           fi
@@ -119,28 +134,41 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Download AOSP Clang (resmi, versi terbaru)
+      - name: Download Selected AOSP Clang
         shell: bash
         run: |
           set -euo pipefail
 
           CLANG_DIR="$RUNNER_TEMP/aosp-clang"
           CLANG_ARCHIVE="$RUNNER_TEMP/clang-${CLANG_VERSION}.tar.gz"
+
           BASE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads"
+
           mkdir -p "$CLANG_DIR"
 
+          echo "======================================"
+          echo "Selected AOSP Clang: ${CLANG_VERSION}"
+          echo "======================================"
+
           ok=0
+
           for branch in $CLANG_BRANCHES; do
             CLANG_URL="$BASE_URL/$branch/clang-${CLANG_VERSION}.tar.gz"
 
             for i in 1 2 3; do
-              echo "Branch: $branch | clang-${CLANG_VERSION} | attempt $i"
+              echo "Branch: $branch"
+              echo "Version: clang-${CLANG_VERSION}"
+              echo "Attempt: $i"
 
-              if curl -fL --connect-timeout 30 --max-time 1800 \
-                   "$CLANG_URL" -o "$CLANG_ARCHIVE" \
+              if curl -fL \
+                   --connect-timeout 30 \
+                   --max-time 1800 \
+                   "$CLANG_URL" \
+                   -o "$CLANG_ARCHIVE" \
                  && tar -tzf "$CLANG_ARCHIVE" >/dev/null 2>&1; then
+
                 ok=1
-                echo "Berhasil dari branch: $branch"
+                echo "Download successful: $branch"
                 break 2
               fi
 
@@ -150,24 +178,43 @@ jobs:
 
           if [ "$ok" = "1" ]; then
             ls -lh "$CLANG_ARCHIVE"
+
             tar -xzf "$CLANG_ARCHIVE" -C "$CLANG_DIR"
 
-            CLANG_PATH="$(find "$CLANG_DIR" \( -type f -o -type l \) -name clang -print -quit)"
+            CLANG_PATH="$(find "$CLANG_DIR" \
+              \( -type f -o -type l \) \
+              -name clang -print -quit)"
+
             if [ -z "$CLANG_PATH" ]; then
               echo "::error::Clang executable not found"
-              find "$CLANG_DIR" -maxdepth 4 -name 'clang*' -print
+              find "$CLANG_DIR" -maxdepth 5 -name 'clang*' -print
               exit 1
             fi
+
             CLANG_BIN="$(dirname "$CLANG_PATH")"
+
           else
-            echo "::warning::AOSP clang-${CLANG_VERSION} gagal diunduh dari semua branch, fallback ke clang-18 dari apt (Ubuntu 24.04)"
-            sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
+            echo "::warning::AOSP Clang ${CLANG_VERSION} tidak ditemukan."
+            echo "::warning::Fallback ke LLVM Clang 18 Ubuntu."
+
+            sudo apt-get install -y --no-install-recommends \
+              clang-18 lld-18 llvm-18
+
             CLANG_BIN="/usr/lib/llvm-18/bin"
           fi
 
-          for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-objdump llvm-readelf; do
+          for tool in \
+            clang \
+            ld.lld \
+            llvm-ar \
+            llvm-nm \
+            llvm-objcopy \
+            llvm-strip \
+            llvm-objdump \
+            llvm-readelf; do
+
             if [ ! -x "$CLANG_BIN/$tool" ]; then
-              echo "::error::Required LLVM tool missing: $CLANG_BIN/$tool"
+              echo "::error::Required LLVM tool missing: $tool"
               ls "$CLANG_BIN" | head -50
               exit 1
             fi
@@ -176,22 +223,28 @@ jobs:
           echo "$CLANG_BIN" >> "$GITHUB_PATH"
           echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
 
-      - name: Verify Clang
+      - name: Verify Selected Clang
         shell: bash
         run: |
           set -euo pipefail
 
+          echo "===== CLANG VERSION ====="
           which clang
           clang --version
+
+          echo "===== LLD VERSION ====="
           ld.lld --version
+
+          echo "===== LLVM AR ====="
           llvm-ar --version | head -3
 
-          echo "CLANG_BIN=$CLANG_BIN"
+          echo "Selected version: ${CLANG_VERSION}"
+          echo "Compiler path: ${CLANG_BIN}"
 
           if [[ "$CLANG_BIN" == /usr/lib/llvm-18/* ]]; then
-            echo "::warning::Build memakai clang-18 Ubuntu (fallback), bukan AOSP clang-${CLANG_VERSION}"
+            echo "::warning::Build menggunakan Ubuntu Clang 18 fallback"
           else
-            echo "Toolchain: AOSP clang-${CLANG_VERSION}"
+            echo "Build menggunakan AOSP Clang ${CLANG_VERSION}"
           fi
 
       - name: Configure GKI Defconfig
@@ -218,7 +271,9 @@ jobs:
           make $MAKE_FLAGS olddefconfig
 
           echo "===== CONFIG CHECK ====="
-          grep -E 'CONFIG_LOCALVERSION=|CONFIG_LOCALVERSION_AUTO|CONFIG_LTO_|CONFIG_TRIM_UNUSED_KSYMS' \
+
+          grep -E \
+            'CONFIG_LOCALVERSION=|CONFIG_LOCALVERSION_AUTO|CONFIG_LTO_|CONFIG_TRIM_UNUSED_KSYMS' \
             out/.config || true
 
       - name: Compile Kernel Image and Modules
@@ -226,19 +281,24 @@ jobs:
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
+
           : > .scmversion
 
-          make -j"$(nproc)" $MAKE_FLAGS Image modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          make -j"$(nproc)" $MAKE_FLAGS Image modules \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
           IMAGE="out/arch/arm64/boot/Image"
+
           if [ ! -s "$IMAGE" ]; then
             echo "::error::Kernel Image was not generated"
             exit 1
           fi
+
           ls -lh "$IMAGE"
 
           VERSION="$(make -s kernelversion)"
           RELEASE="$(cat out/include/config/kernel.release)"
+
           echo "Kernel release: $RELEASE"
 
           if [ "$RELEASE" != "${VERSION}-Wowo-Quantum" ]; then
@@ -249,7 +309,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+
+          git clone --depth=1 \
+            https://github.com/osm0sis/AnyKernel3.git \
+            AnyKernel3
 
       - name: Prepare AnyKernel3
         shell: bash
@@ -257,10 +320,13 @@ jobs:
           set -euo pipefail
 
           mkdir -p release
-          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" AnyKernel3/Image
+
+          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" \
+            AnyKernel3/Image
 
           cat > AnyKernel3/anykernel.sh <<'AK3EOF'
           ### AnyKernel3 Ramdisk Mod Script
+
           properties() { '
           kernel.string=Wowo-Quantum Android 12 GKI 5.10
           do.devicecheck=0
@@ -309,10 +375,15 @@ jobs:
           set -euo pipefail
           cd AnyKernel3
 
-          zip -r9 ../release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip . \
-            -x '.git/*' -x 'README.md' -x '*placeholder*'
+          zip -r9 \
+            ../release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip \
+            . \
+            -x '.git/*' \
+            -x 'README.md' \
+            -x '*placeholder*'
 
           test -s ../release/Wowo-Quantum-Malachite-Android12-GKI-5.10.zip
+
           ls -lh ../release/
 
       - name: Upload Kernel Artifacts
