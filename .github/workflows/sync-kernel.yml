@@ -318,6 +318,7 @@ jobs:
           # aman kalau ternyata sudah ada.
           if grep -q 'SUSFS_LOGI_RL' fs/susfs.c; then
             cat > "$RUNNER_TEMP/logi_rl.h" <<'LOGEOF'
+          #pragma clang diagnostic ignored "-Wmacro-redefined"
           #ifndef SUSFS_LOGI_RL
           #define SUSFS_LOGI_RL(fmt, ...) \
             pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, \
@@ -475,6 +476,10 @@ jobs:
               -E 'error:|undefined (symbol|reference)|ld.lld: error|\*\*\* \[.*\] Error [0-9]+' \
               "$LOG" || true
             echo "::endgroup::"
+
+            # Error pertama jadi annotation merah (kelihatan tanpa buka group)
+            grep -m5 -E 'error:|undefined (symbol|reference)' "$LOG" \
+              | while IFS= read -r L; do echo "::error::${L:0:300}"; done || true
 
             # Ulang single-job: make lanjut dari target yang gagal,
             # jadi cepat dan error aslinya muncul di paling bawah.
