@@ -313,6 +313,27 @@ jobs:
 
           echo "SUSFS patch applied."
 
+          # Fallback: susfs.c memanggil SUSFS_LOGI_RL tapi makronya tidak
+          # terdefinisi di kombinasi susfs.c/susfs.h ini. #ifndef membuat
+          # aman kalau ternyata sudah ada.
+          if grep -q 'SUSFS_LOGI_RL' fs/susfs.c; then
+            cat > "$RUNNER_TEMP/logi_rl.h" <<'LOGEOF'
+          #ifndef SUSFS_LOGI_RL
+          #define SUSFS_LOGI_RL(fmt, ...) \
+            pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, \
+              current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+          #endif
+          LOGEOF
+            LAST_INC="$(grep -n '^#include' fs/susfs.c | tail -n1 | cut -d: -f1)"
+            sed -i "${LAST_INC}r $RUNNER_TEMP/logi_rl.h" fs/susfs.c
+
+            echo "===== susfs.c fallback ====="
+            sed -n "$((LAST_INC - 1)),$((LAST_INC + 8))p" fs/susfs.c
+          fi
+
+          echo "===== SUSFS_LOGI_RL definitions ====="
+          grep -rn 'SUSFS_LOGI_RL' fs/susfs.c include/linux/susfs*.h | head -20
+
       # --------------------------------------------------
       # 10. Configure GKI Defconfig
       # --------------------------------------------------
@@ -389,7 +410,7 @@ jobs:
             -e KSU_SUSFS_OPEN_REDIRECT \
             -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-            -d KSU_SUSFS_ENABLE_LOG
+            -e KSU_SUSFS_ENABLE_LOG
 
           # Apply final Kconfig dependencies
           make $MAKE_FLAGS olddefconfig
@@ -407,6 +428,13 @@ jobs:
 
           if ! grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE"; then
             echo "::error::CONFIG_KSU_SUSFS tidak aktif"
+            exit 1
+          fi
+
+          # SUSFS_LOGI_RL hanya didefinisikan kalau log aktif
+          if grep -q 'SUSFS_LOGI_RL' fs/susfs.c &&
+             ! grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' "$CONFIG_FILE"; then
+            echo "::error::KSU_SUSFS_ENABLE_LOG harus aktif (susfs.c pakai SUSFS_LOGI_RL)"
             exit 1
           fi
 
