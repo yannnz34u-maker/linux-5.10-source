@@ -1,3 +1,4 @@
+
 name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS)
 
 on:
@@ -5,9 +6,13 @@ on:
     inputs:
       ksun_branch:
         description: "KernelSU-Next branch"
+        type: string
+        required: true
         default: "dev-susfs"
       susfs_branch:
         description: "SUSFS branch (simonpunk/susfs4ksu)"
+        type: string
+        required: true
         default: "gki-android12-5.10"
 
 permissions:
@@ -29,6 +34,7 @@ jobs:
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
+
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
       SUSFS_BRANCH: ${{ inputs.susfs_branch }}
 
@@ -71,21 +77,30 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/kernel-source"
 
+          KERNEL_DIR=""
+
           if [[ -f Makefile ]] &&
              grep -q '^VERSION = 5$' Makefile; then
             KERNEL_DIR="$PWD"
+
           elif [[ -f kernel-5.10-source/Makefile ]]; then
             KERNEL_DIR="$PWD/kernel-5.10-source"
+
           else
-            KERNEL_DIR="$(find "$PWD" \
+            FOUND_MAKEFILE="$(find "$PWD" \
               -mindepth 2 \
               -maxdepth 5 \
+              -type f \
               -name Makefile \
               -print \
-              -quit | xargs -r dirname)"
+              -quit)"
+
+            if [[ -n "$FOUND_MAKEFILE" ]]; then
+              KERNEL_DIR="$(dirname "$FOUND_MAKEFILE")"
+            fi
           fi
 
-          if [[ -z "${KERNEL_DIR:-}" ||
+          if [[ -z "$KERNEL_DIR" ||
                 ! -f "$KERNEL_DIR/Makefile" ]]; then
             echo "::error::Kernel Makefile not found"
             exit 1
@@ -93,8 +108,11 @@ jobs:
 
           echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
 
-          echo "Kernel directory:"
+          echo "===== KERNEL DIRECTORY ====="
           echo "$KERNEL_DIR"
+
+          echo "===== SOURCE MAKEFILE ====="
+          head -20 "$KERNEL_DIR/Makefile"
 
       # --------------------------------------------------
       # 3. Verify Kernel Version
@@ -106,9 +124,9 @@ jobs:
 
           cd "$KERNEL_DIR"
 
-          VERSION=$(awk '/^VERSION =/{print $3}' Makefile)
-          PATCHLEVEL=$(awk '/^PATCHLEVEL =/{print $3}' Makefile)
-          SUBLEVEL=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
+          VERSION="$(awk '/^VERSION =/{print $3}' Makefile)"
+          PATCHLEVEL="$(awk '/^PATCHLEVEL =/{print $3}' Makefile)"
+          SUBLEVEL="$(awk '/^SUBLEVEL =/{print $3}' Makefile)"
 
           KERNEL_VER="$VERSION.$PATCHLEVEL.$SUBLEVEL"
 
@@ -171,10 +189,11 @@ jobs:
 
           CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
 
-          echo "Downloading AOSP Clang:"
+          echo "===== CLANG DOWNLOAD ====="
           echo "$CLANG_URL"
 
           curl -L --fail --retry 5 \
+            --retry-delay 3 \
             "$CLANG_URL" \
             -o clang.tar.gz
 
@@ -183,6 +202,8 @@ jobs:
 
           if [[ ! -x "$TOOLCHAIN_DIR/bin/clang" ]]; then
             echo "::error::Clang executable not found"
+            find "$TOOLCHAIN_DIR" -maxdepth 4 -type f \
+              -name clang -print
             exit 1
           fi
 
@@ -222,7 +243,7 @@ jobs:
           set -euo pipefail
 
           echo "===== CLANG OPTIMIZATION ====="
-          clang -### -O2 -c -x c /dev/null 2>&1 | head -30
+          clang -### -O2 -c -x c /dev/null 2>&1
 
           echo "===== BUILD THREADS ====="
           nproc
@@ -231,7 +252,7 @@ jobs:
           clang --version
 
       # --------------------------------------------------
-      # 8. Integrate KernelSU-Next (latest)
+      # 8. Integrate KernelSU-Next
       # --------------------------------------------------
       - name: Integrate KernelSU-Next
         shell: bash
@@ -240,38 +261,52 @@ jobs:
 
           cd "$KERNEL_DIR"
 
-          # Full clone (tanpa --depth) supaya KSU_VERSION kehitung bener
-          git clone --branch "$KSUN_BRANCH" "$KSUN_REPO" KernelSU-Next
+          if [[ -e KernelSU-Next ]]; then
+            rm -rf KernelSU-Next
+          fi
 
-          echo "===== KernelSU-Next ====="
-          echo "Repo   : $KSUN_REPO"
-          echo "Branch : $KSUN_BRANCH"
-          echo "Commit : $(git -C KernelSU-Next rev-parse HEAD)"
+          git clone \
+            --branch "$KSUN_BRANCH" \
+            "$KSUN_REPO" \
+            KernelSU-Next
+
+          echo "===== KERNELSU-NEXT ====="
+          echo "Repository: $KSUN_REPO"
+          echo "Branch: $KSUN_BRANCH"
+          echo "Commit: $(git -C KernelSU-Next rev-parse HEAD)"
 
           if [[ ! -d KernelSU-Next/kernel ]]; then
             echo "::error::KernelSU-Next/kernel not found"
             exit 1
           fi
 
-          # Sama seperti setup.sh resmi: symlink + Makefile + Kconfig
+          # Integrate KernelSU-Next kernel directory
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
 
+          # Add KernelSU to drivers Makefile
           if ! grep -q 'kernelsu' drivers/Makefile; then
-            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' \
+              >> drivers/Makefile
           fi
 
-          if ! grep -q 'kernelsu' drivers/Kconfig; then
-            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' \
+          # Add KernelSU Kconfig
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
+            sed -i \
+              '/^endmenu/i source "drivers/kernelsu/Kconfig"' \
               drivers/Kconfig
           fi
 
-          echo "===== drivers/Makefile (tail) ====="
-          tail -3 drivers/Makefile
-          echo "===== drivers/Kconfig (kernelsu) ====="
+          echo "===== DRIVERS MAKEFILE ====="
+          tail -10 drivers/Makefile
+
+          echo "===== DRIVERS KCONFIG ====="
           grep -n 'kernelsu' drivers/Kconfig
 
+          echo "===== KSU SYMLINK ====="
+          ls -l drivers/kernelsu
+
       # --------------------------------------------------
-      # 9. Apply SUSFS kernel patch (latest)
+      # 9. Apply SUSFS
       # --------------------------------------------------
       - name: Apply SUSFS
         shell: bash
@@ -282,36 +317,88 @@ jobs:
 
           SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
 
-          git clone --depth 1 --branch "$SUSFS_BRANCH" \
-            "$SUSFS_REPO" "$SUSFS_DIR"
+          rm -rf "$SUSFS_DIR"
+
+          git clone \
+            --depth 1 \
+            --branch "$SUSFS_BRANCH" \
+            "$SUSFS_REPO" \
+            "$SUSFS_DIR"
 
           echo "===== SUSFS ====="
-          echo "Repo   : $SUSFS_REPO"
-          echo "Branch : $SUSFS_BRANCH"
-          echo "Commit : $(git -C "$SUSFS_DIR" rev-parse HEAD)"
+          echo "Repository: $SUSFS_REPO"
+          echo "Branch: $SUSFS_BRANCH"
+          echo "Commit: $(git -C "$SUSFS_DIR" rev-parse HEAD)"
 
-          # File baru SUSFS (fs/ dan include/linux/)
-          cp -rv "$SUSFS_DIR"/kernel_patches/fs/. fs/
-          cp -rv "$SUSFS_DIR"/kernel_patches/include/linux/. include/linux/
-
-          # Patch utama ke kernel source
-          PATCH_FILE="$(ls "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_*.patch \
-            | head -n1)"
-
-          echo "Applying: $PATCH_FILE"
-
-          PATCH_FAILED=0
-          patch -p1 --forward --no-backup-if-mismatch \
-            < "$PATCH_FILE" || PATCH_FAILED=1
-
-          if [[ "$PATCH_FAILED" -ne 0 ]] ||
-             find . -name '*.rej' -print -quit | grep -q .; then
-            echo "::error::SUSFS patch gagal / ada hunk reject"
-            find . -name '*.rej' -print -exec cat {} \;
+          # Verify SUSFS patch directories
+          if [[ ! -d "$SUSFS_DIR/kernel_patches/fs" ]]; then
+            echo "::error::SUSFS fs patch directory missing"
             exit 1
           fi
 
-          echo "SUSFS patch applied."
+          if [[ ! -d "$SUSFS_DIR/kernel_patches/include/linux" ]]; then
+            echo "::error::SUSFS include/linux directory missing"
+            exit 1
+          fi
+
+          # Copy SUSFS filesystem files
+          cp -rv \
+            "$SUSFS_DIR/kernel_patches/fs/." \
+            fs/
+
+          # Copy SUSFS Linux headers
+          cp -rv \
+            "$SUSFS_DIR/kernel_patches/include/linux/." \
+            include/linux/
+
+          # Find SUSFS main patch
+          shopt -s nullglob
+
+          PATCH_FILES=(
+            "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_*.patch
+          )
+
+          shopt -u nullglob
+
+          if [[ "${#PATCH_FILES[@]}" -eq 0 ]]; then
+            echo "::error::SUSFS main patch not found"
+            find "$SUSFS_DIR/kernel_patches" \
+              -maxdepth 2 -type f
+            exit 1
+          fi
+
+          PATCH_FILE="${PATCH_FILES[0]}"
+
+          echo "Applying SUSFS patch:"
+          echo "$PATCH_FILE"
+
+          if ! patch -p1 \
+              --forward \
+              --no-backup-if-mismatch \
+              < "$PATCH_FILE"; then
+
+            echo "::error::SUSFS patch failed"
+
+            find . -name '*.rej' \
+              -print \
+              -exec cat {} \;
+
+            exit 1
+          fi
+
+          if find . -name '*.rej' \
+              -print -quit | grep -q .; then
+
+            echo "::error::SUSFS rejected patch found"
+
+            find . -name '*.rej' \
+              -print \
+              -exec cat {} \;
+
+            exit 1
+          fi
+
+          echo "SUSFS patch applied successfully."
 
       # --------------------------------------------------
       # 10. Configure GKI Defconfig
@@ -323,31 +410,52 @@ jobs:
 
           cd "$KERNEL_DIR"
 
+          # Clean previous generated local version
           rm -f localversion localversion.*
+
           : > .scmversion
+
+          echo "===== GKI DEFCONFIG ====="
 
           make $MAKE_FLAGS gki_defconfig
 
           CONFIG_FILE="out/.config"
 
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            echo "::error::GKI config not generated"
+            exit 1
+          fi
+
+          # ------------------------------------------------
           # Performance optimization
-          if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
-            arch/Kconfig; then
-            ./scripts/config --file "$CONFIG_FILE" \
+          # ------------------------------------------------
+          if grep -q \
+              '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
+              arch/Kconfig; then
+
+            ./scripts/config \
+              --file "$CONFIG_FILE" \
               -e CC_OPTIMIZE_FOR_PERFORMANCE
           fi
 
-          if grep -q '^config CC_OPTIMIZE_FOR_SIZE' \
-            arch/Kconfig; then
-            ./scripts/config --file "$CONFIG_FILE" \
+          if grep -q \
+              '^config CC_OPTIMIZE_FOR_SIZE' \
+              arch/Kconfig; then
+
+            ./scripts/config \
+              --file "$CONFIG_FILE" \
               -d CC_OPTIMIZE_FOR_SIZE
           fi
 
-          # ThinLTO optimization
-          if grep -Rqs '^config LTO_CLANG_THIN' \
-            arch/Kconfig init/Kconfig; then
+          # ------------------------------------------------
+          # ThinLTO
+          # ------------------------------------------------
+          if grep -Rqs \
+              '^config LTO_CLANG_THIN' \
+              arch/Kconfig init/Kconfig; then
 
-            ./scripts/config --file "$CONFIG_FILE" \
+            ./scripts/config \
+              --file "$CONFIG_FILE" \
               -e LTO_CLANG \
               -e LTO_CLANG_THIN \
               -d LTO_CLANG_FULL \
@@ -358,23 +466,32 @@ jobs:
             echo "::warning::ThinLTO option not found"
           fi
 
-          # Keep kernel stack protection
-          if grep -Rqs '^config STACKPROTECTOR' \
-            arch/Kconfig security/Kconfig; then
-            ./scripts/config --file "$CONFIG_FILE" \
+          # ------------------------------------------------
+          # Stack protection
+          # ------------------------------------------------
+          if grep -Rqs \
+              '^config STACKPROTECTOR' \
+              arch/Kconfig security/Kconfig; then
+
+            ./scripts/config \
+              --file "$CONFIG_FILE" \
               -e STACKPROTECTOR
           fi
 
-          if grep -Rqs '^config STACKPROTECTOR_STRONG' \
-            arch/Kconfig security/Kconfig; then
-            ./scripts/config --file "$CONFIG_FILE" \
+          if grep -Rqs \
+              '^config STACKPROTECTOR_STRONG' \
+              arch/Kconfig security/Kconfig; then
+
+            ./scripts/config \
+              --file "$CONFIG_FILE" \
               -e STACKPROTECTOR_STRONG
           fi
 
-          # ---- KernelSU-Next + SUSFS ----
-          # Opsi yang tidak ada di versi SUSFS ini akan dibuang
-          # otomatis oleh olddefconfig.
-          ./scripts/config --file "$CONFIG_FILE" \
+          # ------------------------------------------------
+          # KernelSU-Next + SUSFS options
+          # ------------------------------------------------
+          ./scripts/config \
+            --file "$CONFIG_FILE" \
             -e KPROBES \
             -e HAVE_KPROBES \
             -e KPROBE_EVENTS \
@@ -391,7 +508,9 @@ jobs:
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             -d KSU_SUSFS_ENABLE_LOG
 
-          # Apply final Kconfig dependencies
+          # ------------------------------------------------
+          # Resolve Kconfig dependencies
+          # ------------------------------------------------
           make $MAKE_FLAGS olddefconfig
 
           echo "===== FINAL CONFIG ====="
@@ -400,13 +519,15 @@ jobs:
             'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_KPROBES' \
             "$CONFIG_FILE" || true
 
+          # Verify KernelSU
           if ! grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE"; then
-            echo "::error::CONFIG_KSU tidak aktif (cek Kconfig/drivers)"
+            echo "::error::CONFIG_KSU is not enabled"
             exit 1
           fi
 
+          # Verify SUSFS
           if ! grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE"; then
-            echo "::error::CONFIG_KSU_SUSFS tidak aktif"
+            echo "::error::CONFIG_KSU_SUSFS is not enabled"
             exit 1
           fi
 
@@ -416,25 +537,52 @@ jobs:
             echo "::warning::ThinLTO disabled by Kconfig"
           fi
 
+          cp "$CONFIG_FILE" \
+            "$GITHUB_WORKSPACE/kernel.config"
+
       # --------------------------------------------------
       # 11. Build Kernel
       # --------------------------------------------------
       - name: Build Wowo-Quantum Kernel
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           cd "$KERNEL_DIR"
+
+          BUILD_LOG="$GITHUB_WORKSPACE/build.log"
+
+          # Create log before compilation
+          : > "$BUILD_LOG"
 
           echo "===== BUILD INFORMATION ====="
           echo "Kernel: $KERNEL_VERSION"
           echo "Compiler: $CLANG_VERSION"
           echo "Localversion: $LOCALVERSION"
           echo "Build jobs: $(nproc)"
+          echo "Kernel directory: $KERNEL_DIR"
+
+          echo "===== START BUILD ====="
 
           make -j"$(nproc)" $MAKE_FLAGS \
             Image modules \
-            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            2>&1 | tee "$BUILD_LOG"
+
+          BUILD_STATUS="${PIPESTATUS[0]}"
+
+          if [[ "$BUILD_STATUS" -ne 0 ]]; then
+            echo "::group::Kernel Build Failure - Last 200 Lines"
+
+            tail -n 200 "$BUILD_LOG"
+
+            echo "::endgroup::"
+
+            echo "::error::Kernel build failed with exit code $BUILD_STATUS"
+
+            exit "$BUILD_STATUS"
+          fi
+
+          echo "===== BUILD SUCCESS ====="
 
       # --------------------------------------------------
       # 12. Verify Kernel Output
@@ -453,15 +601,19 @@ jobs:
             exit 1
           fi
 
-          echo "===== IMAGE ====="
+          echo "===== KERNEL IMAGE ====="
           ls -lh "$IMAGE"
           file "$IMAGE"
 
           echo "===== MODULES ====="
-          find out -type f -name '*.ko' | head -50 || true
+          find out -type f -name '*.ko' \
+            | head -50 || true
 
-          cp "$IMAGE" "$GITHUB_WORKSPACE/Image"
-          cp out/.config "$GITHUB_WORKSPACE/kernel.config"
+          cp "$IMAGE" \
+            "$GITHUB_WORKSPACE/Image"
+
+          cp out/.config \
+            "$GITHUB_WORKSPACE/kernel.config"
 
       # --------------------------------------------------
       # 13. Checkout AnyKernel3
@@ -475,7 +627,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 14. Install Your AnyKernel3 Script
+      # 14. Configure AnyKernel3
       # --------------------------------------------------
       - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
@@ -484,7 +636,8 @@ jobs:
 
           AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
 
-          cp "$GITHUB_WORKSPACE/Image" "$AK3_DIR/Image"
+          cp "$GITHUB_WORKSPACE/Image" \
+            "$AK3_DIR/Image"
 
           cd "$AK3_DIR"
 
@@ -545,7 +698,9 @@ jobs:
 
           ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip"
 
-          zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
+          zip -r9 \
+            "$GITHUB_WORKSPACE/$ZIP_NAME" \
+            . \
             -x '.git/*' \
             -x '*.md'
 
@@ -553,6 +708,8 @@ jobs:
 
           echo "===== ZIP PACKAGE ====="
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
+
+          unzip -t "$GITHUB_WORKSPACE/$ZIP_NAME"
 
       # --------------------------------------------------
       # 16. Upload AnyKernel3 ZIP
@@ -585,6 +742,7 @@ jobs:
           name: Wowo-Quantum-Kernel-Config
           path: kernel.config
           if-no-files-found: error
+          compression-level: 0
 
       # --------------------------------------------------
       # 19. Upload Build Log
