@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    name: Wowo-Quantum Android 12 GKI 5.10.272
+    name: Wowo-Quantum Android 12 GKI 5.10.272 + KSUN + SUSFS
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -20,6 +20,12 @@ jobs:
 
       CLANG_VERSION: clang-r416183b
       CLANG_BRANCH: android12-release
+
+      KSUN_VERSION: v3.4.2
+      KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
+
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_BRANCH: gki-android12-5.10
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
@@ -61,17 +67,28 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel-source"
 
           if [[ -f Makefile ]] &&
-             grep -q '^VERSION = 5$' Makefile; then
+             grep -q '^VERSION = 5$' Makefile &&
+             grep -q '^PATCHLEVEL = 10$' Makefile; then
             KERNEL_DIR="$PWD"
+
           elif [[ -f kernel-5.10-source/Makefile ]]; then
             KERNEL_DIR="$PWD/kernel-5.10-source"
+
           else
-            KERNEL_DIR="$(find "$PWD" \
-              -mindepth 2 \
-              -maxdepth 5 \
-              -name Makefile \
-              -print \
-              -quit | xargs -r dirname)"
+            KERNEL_DIR="$(
+              find "$PWD" \
+                -mindepth 2 \
+                -maxdepth 5 \
+                -name Makefile \
+                -print |
+              while read -r file; do
+                if grep -q '^VERSION = 5$' "$file" &&
+                   grep -q '^PATCHLEVEL = 10$' "$file"; then
+                  dirname "$file"
+                  break
+                fi
+              done
+            )"
           fi
 
           if [[ -z "${KERNEL_DIR:-}" ||
@@ -129,6 +146,7 @@ jobs:
             curl \
             flex \
             git \
+            jq \
             libelf-dev \
             libssl-dev \
             lld \
@@ -202,24 +220,157 @@ jobs:
           command -v ld.lld
 
       # --------------------------------------------------
-      # 7. Verify Optimization Tools
+      # 7. Integrate KernelSU-Next Official Release
       # --------------------------------------------------
-      - name: Verify Optimization Tools
+      - name: Integrate KernelSU-Next
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "===== CLANG OPTIMIZATION ====="
-          clang -### -O2 -c -x c /dev/null 2>&1 | head -30
+          cd "$KERNEL_DIR"
 
-          echo "===== BUILD THREADS ====="
-          nproc
+          echo "===== KernelSU-Next ====="
+          echo "Version: $KSUN_VERSION"
 
-          echo "===== LLVM IAS ====="
-          clang --version
+          # Official KernelSU-Next setup script
+          curl -LSs \
+            "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
+            -o "$RUNNER_TEMP/ksun_setup.sh"
+
+          bash "$RUNNER_TEMP/ksun_setup.sh" "$KSUN_VERSION"
+
+          # Verify integration
+          if [[ ! -e drivers/kernelsu ]]; then
+            echo "::error::KernelSU-Next driver integration failed"
+            exit 1
+          fi
+
+          if [[ ! -d KernelSU ]]; then
+            echo "::error::KernelSU source directory not found"
+            exit 1
+          fi
+
+          echo "KernelSU-Next integrated."
+
+          if [[ -d KernelSU/.git ]]; then
+            echo "KernelSU commit:"
+            git -C KernelSU rev-parse HEAD
+          fi
 
       # --------------------------------------------------
-      # 8. Configure GKI Defconfig
+      # 8. Download Official SUSFS
+      # --------------------------------------------------
+      - name: Download SUSFS Official
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
+
+          git clone \
+            --depth=1 \
+            --branch "$SUSFS_BRANCH" \
+            "$SUSFS_REPO" \
+            "$SUSFS_DIR"
+
+          echo "SUSFS branch:"
+          git -C "$SUSFS_DIR" branch --show-current
+
+          echo "SUSFS commit:"
+          git -C "$SUSFS_DIR" rev-parse HEAD
+
+          SUSFS_PATCH="$SUSFS_DIR/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+
+          if [[ ! -f "$SUSFS_PATCH" ]]; then
+            echo "::error::SUSFS Android 12 5.10 patch not found"
+            exit 1
+          fi
+
+          echo "SUSFS patch found."
+
+      # --------------------------------------------------
+      # 9. Apply SUSFS KernelSU Patch
+      # --------------------------------------------------
+      - name: Apply SUSFS KernelSU Patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
+
+          KSUN_SUSFS_PATCH="$SUSFS_DIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+
+          if [[ ! -f "$KSUN_SUSFS_PATCH" ]]; then
+            echo "::error::KernelSU SUSFS patch not found"
+            exit 1
+          fi
+
+          echo "===== Check KernelSU SUSFS Patch ====="
+
+          patch --dry-run -p1 \
+            -d KernelSU \
+            < "$KSUN_SUSFS_PATCH"
+
+          echo "===== Apply KernelSU SUSFS Patch ====="
+
+          patch -p1 \
+            -d KernelSU \
+            < "$KSUN_SUSFS_PATCH"
+
+          echo "KernelSU SUSFS patch applied."
+
+      # --------------------------------------------------
+      # 10. Copy SUSFS Source Files
+      # --------------------------------------------------
+      - name: Copy SUSFS Sources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
+
+          mkdir -p fs include/linux
+
+          cp -a \
+            "$SUSFS_DIR/kernel_patches/fs/." \
+            fs/
+
+          cp -a \
+            "$SUSFS_DIR/kernel_patches/include/linux/." \
+            include/linux/
+
+          echo "SUSFS source files copied."
+
+      # --------------------------------------------------
+      # 11. Apply SUSFS Kernel Patch
+      # --------------------------------------------------
+      - name: Apply SUSFS Kernel Patch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          SUSFS_PATCH="$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+
+          echo "===== SUSFS Patch Check ====="
+
+          patch --dry-run -p1 \
+            < "$SUSFS_PATCH"
+
+          echo "===== Apply SUSFS Patch ====="
+
+          patch -p1 \
+            < "$SUSFS_PATCH"
+
+          echo "SUSFS kernel patch applied."
+
+      # --------------------------------------------------
+      # 12. Configure GKI Defconfig
       # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
@@ -235,6 +386,14 @@ jobs:
 
           CONFIG_FILE="out/.config"
 
+          # KernelSU-Next
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e KSU
+
+          # SUSFS
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e KSU_SUSFS
+
           # Performance optimization
           if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig; then
@@ -248,7 +407,7 @@ jobs:
               -d CC_OPTIMIZE_FOR_SIZE
           fi
 
-          # ThinLTO optimization
+          # ThinLTO
           if grep -Rqs '^config LTO_CLANG_THIN' \
             arch/Kconfig init/Kconfig; then
 
@@ -257,13 +416,11 @@ jobs:
               -e LTO_CLANG_THIN \
               -d LTO_CLANG_FULL \
               -d LTO_NONE
-
-            echo "ThinLTO requested."
           else
             echo "::warning::ThinLTO option not found"
           fi
 
-          # Keep kernel stack protection
+          # Stack protection
           if grep -Rqs '^config STACKPROTECTOR' \
             arch/Kconfig security/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
@@ -276,23 +433,40 @@ jobs:
               -e STACKPROTECTOR_STRONG
           fi
 
-          # Apply final Kconfig dependencies
+          # Disable automatic localversion suffix
+          ./scripts/config --file "$CONFIG_FILE" \
+            -d LOCALVERSION_AUTO
+
+          # Apply Kconfig dependencies
           make $MAKE_FLAGS olddefconfig
 
           echo "===== FINAL CONFIG ====="
 
           grep -E \
-            'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=' \
+            'CONFIG_KSU=|CONFIG_KSU_SUSFS=|CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=' \
             "$CONFIG_FILE" || true
 
-          if grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE"; then
-            echo "ThinLTO: enabled"
-          else
+          # Verify KernelSU
+          if ! grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE"; then
+            echo "::error::KernelSU CONFIG_KSU disabled"
+            exit 1
+          fi
+
+          # Verify SUSFS
+          if ! grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE"; then
+            echo "::error::SUSFS CONFIG_KSU_SUSFS disabled"
+            exit 1
+          fi
+
+          # Verify ThinLTO
+          if ! grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE"; then
             echo "::warning::ThinLTO disabled by Kconfig"
           fi
 
+          echo "KernelSU and SUSFS configuration verified."
+
       # --------------------------------------------------
-      # 9. Build Kernel
+      # 13. Build Kernel
       # --------------------------------------------------
       - name: Build Wowo-Quantum Kernel
         shell: bash
@@ -304,6 +478,8 @@ jobs:
           echo "===== BUILD INFORMATION ====="
           echo "Kernel: $KERNEL_VERSION"
           echo "Compiler: $CLANG_VERSION"
+          echo "KernelSU-Next: $KSUN_VERSION"
+          echo "SUSFS: $SUSFS_BRANCH"
           echo "Localversion: $LOCALVERSION"
           echo "Build jobs: $(nproc)"
 
@@ -312,7 +488,7 @@ jobs:
             2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       # --------------------------------------------------
-      # 10. Verify Kernel Output
+      # 14. Verify Kernel Output
       # --------------------------------------------------
       - name: Verify Kernel Output
         shell: bash
@@ -339,7 +515,48 @@ jobs:
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
 
       # --------------------------------------------------
-      # 11. Checkout AnyKernel3
+      # 15. Download KernelSU-Next Manager
+      # --------------------------------------------------
+      - name: Download KernelSU-Next Manager
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_API="https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/tags/$KSUN_VERSION"
+
+          curl -L --fail --retry 5 \
+            -H "Accept: application/vnd.github+json" \
+            "$RELEASE_API" \
+            -o "$RUNNER_TEMP/ksun_release.json"
+
+          APK_URL="$(
+            jq -r '
+              .assets[]
+              | select(.name | endswith(".apk"))
+              | select(.name | test("manager|release"; "i"))
+              | .browser_download_url
+            ' "$RUNNER_TEMP/ksun_release.json" |
+            head -n 1
+          )"
+
+          if [[ -z "$APK_URL" || "$APK_URL" == "null" ]]; then
+            echo "::error::KernelSU-Next Manager APK not found"
+            exit 1
+          fi
+
+          APK_NAME="$(basename "$APK_URL")"
+
+          curl -L --fail --retry 5 \
+            "$APK_URL" \
+            -o "$GITHUB_WORKSPACE/$APK_NAME"
+
+          echo "KSUN_APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+
+          echo "===== MANAGER APK ====="
+          ls -lh "$GITHUB_WORKSPACE/$APK_NAME"
+
+      # --------------------------------------------------
+      # 16. Checkout AnyKernel3
       # --------------------------------------------------
       - name: Checkout AnyKernel3
         uses: actions/checkout@v4
@@ -350,7 +567,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 12. Install Your AnyKernel3 Script
+      # 17. Configure AnyKernel3
       # --------------------------------------------------
       - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
@@ -366,7 +583,7 @@ jobs:
           cat > anykernel.sh <<'AK3EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Wowo-Quantum Android 12 GKI 5.10
+          kernel.string=Wowo-Quantum Android 12 GKI 5.10.272 KSUN SUSFS
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -392,6 +609,7 @@ jobs:
           ui_print ' ';
           ui_print '  -----------------------------------------------';
           ui_print '     QUANTUM wowoLTS | ANDROID 12 | GKI 5.10';
+          ui_print '     KernelSU-Next + SUSFS';
           ui_print '  -----------------------------------------------';
           ui_print ' ';
 
@@ -408,7 +626,7 @@ jobs:
           cat anykernel.sh
 
       # --------------------------------------------------
-      # 13. Package Universal ZIP
+      # 18. Package Universal ZIP
       # --------------------------------------------------
       - name: Package Wowo-Quantum Universal ZIP
         shell: bash
@@ -417,7 +635,7 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/AnyKernel3"
 
-          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272.zip"
+          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip"
 
           zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
             -x '.git/*' \
@@ -429,18 +647,18 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
       # --------------------------------------------------
-      # 14. Upload AnyKernel3 ZIP
+      # 19. Upload AnyKernel3 ZIP
       # --------------------------------------------------
       - name: Upload Wowo-Quantum Universal ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272
-          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272.zip
+          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS
+          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip
           if-no-files-found: error
           compression-level: 0
 
       # --------------------------------------------------
-      # 15. Upload Kernel Image
+      # 20. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
@@ -451,17 +669,29 @@ jobs:
           compression-level: 0
 
       # --------------------------------------------------
-      # 16. Upload Kernel Config
+      # 21. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Kernel-Config
+          name: Wowo-Quantum-Kernel-Config-KSUN-SUSFS
           path: kernel.config
           if-no-files-found: error
+          compression-level: 0
 
       # --------------------------------------------------
-      # 17. Upload Build Log
+      # 22. Upload KernelSU-Next Manager
+      # --------------------------------------------------
+      - name: Upload KernelSU-Next Manager
+        uses: actions/upload-artifact@v4
+        with:
+          name: KernelSU-Next-Manager-v3.4.2
+          path: ${{ env.KSUN_APK_NAME }}
+          if-no-files-found: error
+          compression-level: 0
+
+      # --------------------------------------------------
+      # 23. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
