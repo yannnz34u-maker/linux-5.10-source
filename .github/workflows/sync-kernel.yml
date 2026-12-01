@@ -42,7 +42,7 @@ on:
         description: "Big CPU frequency (MHz)"
         required: true
         type: choice
-        default: "2200"
+        default: "2300"
         options:
           - "725"
           - "800"
@@ -59,7 +59,7 @@ on:
           - "1900"
           - "2000"
           - "2100"
-          - "2200"
+          - "2300"
 
 permissions:
   contents: read
