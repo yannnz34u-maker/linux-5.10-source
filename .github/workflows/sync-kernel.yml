@@ -1,4 +1,3 @@
-
 name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS)
 
 on:
@@ -25,6 +24,36 @@ on:
           - performance
         default: balanced
 
+      little_mhz:
+        description: "Little CPU MHz selection (build parameter only)"
+        required: true
+        type: choice
+        options:
+          - "500"
+          - "725"
+          - "1000"
+          - "1200"
+          - "1400"
+          - "1600"
+          - "1800"
+          - "2000"
+        default: "2000"
+
+      big_mhz:
+        description: "Big CPU MHz selection (build parameter only)"
+        required: true
+        type: choice
+        options:
+          - "725"
+          - "1000"
+          - "1200"
+          - "1400"
+          - "1600"
+          - "1800"
+          - "2000"
+          - "2200"
+        default: "2200"
+
 permissions:
   contents: read
 
@@ -49,6 +78,8 @@ jobs:
       SUSFS_BRANCH: ${{ inputs.susfs_branch }}
 
       CPU_PROFILE: ${{ inputs.cpu_profile }}
+      LITTLE_MHZ: ${{ inputs.little_mhz }}
+      BIG_MHZ: ${{ inputs.big_mhz }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
@@ -299,9 +330,7 @@ jobs:
             --enable CONFIG_KSU_SUSFS \
             --enable CONFIG_KSU_MANUAL_HOOK
 
-          # CPU governor profile:
-          # balanced = schedutil
-          # performance = performance governor
+          # CPU governor profile
           if [ "$CPU_PROFILE" = "performance" ]; then
             scripts/config --file out/.config \
               --enable CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
@@ -339,6 +368,9 @@ jobs:
           make O=out ARCH=arm64 olddefconfig
 
           echo "Selected CPU profile: $CPU_PROFILE"
+          echo "Little CPU MHz selection: $LITTLE_MHZ MHz"
+          echo "Big CPU MHz selection: $BIG_MHZ MHz"
+          echo "NOTE: MHz selections are build parameters; they are not applied to CPUFreq."
 
           echo "----- CPU frequency config -----"
           grep -E \
@@ -403,6 +435,8 @@ jobs:
 
           echo "Building with $JOBS jobs"
           echo "CPU profile: $CPU_PROFILE"
+          echo "Little CPU MHz selection: $LITTLE_MHZ MHz"
+          echo "Big CPU MHz selection: $BIG_MHZ MHz"
 
           set +e
 
@@ -512,17 +546,18 @@ jobs:
           patch_vbmeta_flag=auto
           EOF
 
-          cat > AnyKernel3/banner <<'EOF'
+          cat > AnyKernel3/banner <<EOF
           QUANTUM wowoLTS | ANDROID 12 | GKI 5.10
 
           KernelSU-Next + SUSFS
-          CPU Profile: $CPU_PROFILE
+          CPU Profile: ${CPU_PROFILE}
+          Little CPU MHz selection: ${LITTLE_MHZ} MHz
+          Big CPU MHz selection: ${BIG_MHZ} MHz
+
+          MHz values are build parameters, not applied CPU clock limits.
 
           KERNEL FLASH SUCCESSFUL
           EOF
-
-          # Expand profile variable in banner
-          sed -i "s/\$CPU_PROFILE/$CPU_PROFILE/g" AnyKernel3/banner
 
           rm -f AnyKernel3/.git
 
@@ -535,7 +570,7 @@ jobs:
           cd AnyKernel3
 
           zip -r9 \
-            "$GITHUB_WORKSPACE/output/Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-${CPU_PROFILE}.zip" \
+            "$GITHUB_WORKSPACE/output/Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-${CPU_PROFILE}-little${LITTLE_MHZ}-big${BIG_MHZ}.zip" \
             . \
             -x '*.git*' \
             -x 'README.md' \
@@ -563,7 +598,7 @@ jobs:
       - name: Upload AnyKernel3 ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Android12-GKI-5.10.272-KSUN-SUSFS-${{ inputs.cpu_profile }}
+          name: Wowo-Quantum-Android12-GKI-5.10.272-KSUN-SUSFS-${{ inputs.cpu_profile }}-little${{ inputs.little_mhz }}-big${{ inputs.big_mhz }}
           path: output/*.zip
           if-no-files-found: error
           compression-level: 0
