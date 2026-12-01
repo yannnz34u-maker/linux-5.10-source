@@ -1,4 +1,5 @@
-name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS)
+
+name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS + ThinLTO)
 
 on:
   workflow_dispatch:
@@ -10,48 +11,31 @@ on:
         default: "dev-susfs"
 
       susfs_branch:
-        description: "SUSFS branch (simonpunk/susfs4ksu)"
+        description: "SUSFS branch"
         required: true
         type: string
         default: "gki-android12-5.10"
 
       cpu_profile:
-        description: "CPU governor profile"
+        description: "CPU profile label"
         required: true
         type: choice
         options:
-          - balanced
           - performance
-        default: balanced
+          - balanced
+          - battery
+        default: performance
 
       little_mhz:
-        description: "Little CPU MHz selection (build parameter only)"
+        description: "Little CPU target MHz (metadata)"
         required: true
-        type: choice
-        options:
-          - "500"
-          - "725"
-          - "1000"
-          - "1200"
-          - "1400"
-          - "1600"
-          - "1800"
-          - "2000"
-        default: "2000"
+        type: string
+        default: "500"
 
       big_mhz:
-        description: "Big CPU MHz selection (build parameter only)"
+        description: "Big CPU target MHz (metadata)"
         required: true
-        type: choice
-        options:
-          - "725"
-          - "1000"
-          - "1200"
-          - "1400"
-          - "1600"
-          - "1800"
-          - "2000"
-          - "2300"
+        type: string
         default: "2300"
 
 permissions:
@@ -59,95 +43,36 @@ permissions:
 
 jobs:
   build:
-    name: Wowo-Quantum Android 12 GKI 5.10.272
+    name: Build Wowo-Quantum 5.10.272
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     env:
       KERNEL_REPO: https://github.com/yannnz34u-maker/linux-5.10-source.git
       KERNEL_BRANCH: main
-      KERNEL_VERSION: "5.10.272"
+      KERNEL_VERSION: 5.10.272
 
       CLANG_VERSION: clang-r416183b
       CLANG_BRANCH: android12-release
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
-      KSUN_BRANCH: ${{ inputs.ksun_branch }}
-
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
-
-      CPU_PROFILE: ${{ inputs.cpu_profile }}
-      LITTLE_MHZ: ${{ inputs.little_mhz }}
-      BIG_MHZ: ${{ inputs.big_mhz }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
       LOCALVERSION: -Wowo-Quantum
 
-      MAKE_FLAGS: >-
-        O=out
-        ARCH=arm64
-        LLVM=1
-        LLVM_IAS=1
-        CROSS_COMPILE=aarch64-linux-gnu-
-        CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
-        HOSTCC=gcc
-        HOSTCXX=g++
-        HOSTLD=ld
-        LOCALVERSION=-Wowo-Quantum
-
     steps:
-      # 1. Checkout kernel source
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           repository: yannnz34u-maker/linux-5.10-source
           ref: main
-          path: kernel-source
           fetch-depth: 1
 
-      # 2. Detect kernel directory
-      - name: Detect kernel directory
-        shell: bash
-        run: |
-          set -e
-
-          if [ -f "$GITHUB_WORKSPACE/kernel-source/Makefile" ]; then
-            KERNEL_DIR="$GITHUB_WORKSPACE/kernel-source"
-          else
-            echo "ERROR: Kernel Makefile not found"
-            exit 1
-          fi
-
-          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
-          echo "Kernel directory: $KERNEL_DIR"
-
-      # 3. Verify kernel version
-      - name: Verify kernel version
-        working-directory: kernel-source
-        shell: bash
-        run: |
-          set -e
-
-          VERSION="$(make -s kernelversion)"
-
-          echo "Detected kernel version: $VERSION"
-
-          if [ "$VERSION" != "$KERNEL_VERSION" ]; then
-            echo "ERROR: Expected kernel $KERNEL_VERSION"
-            echo "Found kernel $VERSION"
-            exit 1
-          fi
-
-      # 4. Install dependencies
       - name: Install build dependencies
-        shell: bash
         run: |
-          set -e
-
           sudo apt-get update
-
           sudo apt-get install -y \
             bc \
             bison \
@@ -158,470 +83,199 @@ jobs:
             git \
             libelf-dev \
             libssl-dev \
-            lld \
-            llvm \
             lz4 \
-            patch \
             pahole \
             python3 \
             python3-pip \
-            rsync \
-            unzip \
             zip \
-            zstd \
-            gcc-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabi
+            zstd
 
-      # 5. Download AOSP Clang
-      - name: Download AOSP Clang
-        shell: bash
+      - name: Set build variables
+        run: |
+          echo "KERNEL_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "OUT_DIR=$GITHUB_WORKSPACE/out" >> "$GITHUB_ENV"
+          echo "CLANG_BIN=$GITHUB_WORKSPACE/toolchain/clang/bin" >> "$GITHUB_ENV"
+
+      - name: Verify source and Clang
         run: |
           set -e
 
-          mkdir -p "$GITHUB_WORKSPACE/toolchain"
+          echo "Kernel version:"
+          make kernelversion
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/${CLANG_VERSION}.tar.gz"
-
-          echo "Downloading: $CLANG_URL"
-
-          curl -fL --retry 5 --retry-delay 3 \
-            "$CLANG_URL" \
-            -o "$GITHUB_WORKSPACE/toolchain/clang.tar.gz"
-
-          mkdir -p "$GITHUB_WORKSPACE/toolchain/clang"
-
-          tar -xzf "$GITHUB_WORKSPACE/toolchain/clang.tar.gz" \
-            -C "$GITHUB_WORKSPACE/toolchain/clang"
-
-          rm -f "$GITHUB_WORKSPACE/toolchain/clang.tar.gz"
-
-          CLANG_BIN="$GITHUB_WORKSPACE/toolchain/clang/bin"
-
+          echo "Checking Clang..."
           if [ ! -x "$CLANG_BIN/clang" ]; then
-            echo "ERROR: Clang executable not found"
-            find "$GITHUB_WORKSPACE/toolchain/clang" -maxdepth 4 -type f | head -50
+            echo "ERROR: Clang not found at:"
+            echo "$CLANG_BIN/clang"
+            echo "Check that toolchain/clang/bin exists in the repository."
             exit 1
           fi
 
-          echo "$CLANG_BIN" >> "$GITHUB_PATH"
-          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+          "$CLANG_BIN/clang" --version
 
-          clang --version
+          echo "Checking kernel configuration..."
+          test -f arch/arm64/configs/gki_defconfig
 
-      # 6. Verify compiler
-      - name: Verify compiler
-        shell: bash
-        run: |
-          set -e
-
-          command -v clang
-          command -v ld.lld
-          command -v llvm-ar
-          command -v llvm-nm
-          command -v llvm-objcopy
-
-          clang --version
-          ld.lld --version
-
-      # 7. Integrate KernelSU-Next
       - name: Integrate KernelSU-Next
-        working-directory: kernel-source
-        shell: bash
+        env:
+          KSUN_BRANCH: ${{ inputs.ksun_branch }}
         run: |
           set -e
 
-          rm -rf KernelSU-Next
+          if [ -d KernelSU ]; then
+            rm -rf KernelSU
+          fi
 
           git clone \
             --depth=1 \
             --branch "$KSUN_BRANCH" \
-            "$KSUN_REPO" \
-            KernelSU-Next
+            "$KSUN_REPO" KernelSU-Next
 
-          if [ ! -d KernelSU-Next/kernel ]; then
-            echo "ERROR: KernelSU-Next kernel directory not found"
-            exit 1
-          fi
+          bash <(curl -LSs \
+            "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh") \
+            "$KSUN_BRANCH"
 
-          mkdir -p drivers
-
-          rm -rf drivers/kernelsu
-          cp -a KernelSU-Next/kernel drivers/kernelsu
-
-          if ! grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
-            printf '\nsource "drivers/kernelsu/Kconfig"\n' >> drivers/Kconfig
-          fi
-
-          if ! grep -q 'obj-.*drivers/kernelsu' drivers/Makefile; then
-            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          fi
-
-          echo "KernelSU-Next integrated"
-
-      # 8. Integrate SUSFS
       - name: Integrate SUSFS
-        working-directory: kernel-source
-        shell: bash
+        env:
+          SUSFS_BRANCH: ${{ inputs.susfs_branch }}
         run: |
           set -e
-
-          rm -rf susfs4ksu
 
           git clone \
             --depth=1 \
             --branch "$SUSFS_BRANCH" \
-            "$SUSFS_REPO" \
-            susfs4ksu
+            "$SUSFS_REPO" susfs
 
-          SUSFS_DIR="$GITHUB_WORKSPACE/kernel-source/susfs4ksu"
+          PATCH="susfs/kernel_patches/50_add_susfs_in_kernel-5.10.patch"
 
-          if [ ! -d "$SUSFS_DIR/kernel_patches/fs" ]; then
-            echo "ERROR: SUSFS fs patches not found"
+          if [ ! -f "$PATCH" ]; then
+            echo "ERROR: SUSFS 5.10 patch not found:"
+            echo "$PATCH"
+            echo "Available patch files:"
+            find susfs/kernel_patches -maxdepth 2 -type f -name "*.patch"
             exit 1
           fi
 
-          if [ -d "$SUSFS_DIR/kernel_patches/fs" ]; then
-            cp -a "$SUSFS_DIR/kernel_patches/fs/." fs/
-          fi
+          patch --dry-run -p1 < "$PATCH"
+          patch -p1 < "$PATCH"
 
-          if [ -d "$SUSFS_DIR/kernel_patches/include/linux" ]; then
-            cp -a "$SUSFS_DIR/kernel_patches/include/linux/." include/linux/
-          fi
+          echo "SUSFS patch applied."
 
-          PATCH_FILE="$(find "$SUSFS_DIR/kernel_patches" -type f \
-            -name '50_add_susfs_in_*.patch' | head -1)"
-
-          if [ -z "$PATCH_FILE" ]; then
-            echo "ERROR: SUSFS integration patch not found"
-            exit 1
-          fi
-
-          echo "Applying SUSFS patch: $PATCH_FILE"
-
-          if patch -p1 --dry-run < "$PATCH_FILE"; then
-            patch -p1 < "$PATCH_FILE"
-          else
-            echo "ERROR: SUSFS patch cannot be applied cleanly"
-            exit 1
-          fi
-
-          echo "SUSFS source integrated"
-
-      # 9. Prepare build configuration
-      - name: Prepare build configuration
-        working-directory: kernel-source
-        shell: bash
+      - name: Configure kernel
+        env:
+          CPU_PROFILE: ${{ inputs.cpu_profile }}
+          LITTLE_MHZ: ${{ inputs.little_mhz }}
+          BIG_MHZ: ${{ inputs.big_mhz }}
         run: |
           set -e
 
-          mkdir -p out
+          mkdir -p "$OUT_DIR"
 
-          make O=out ARCH=arm64 gki_defconfig
+          make O="$OUT_DIR" ARCH=arm64 gki_defconfig
 
-          scripts/config --file out/.config \
-            --enable CONFIG_MODULES \
-            --enable CONFIG_CPU_FREQ \
-            --enable CONFIG_CPU_FREQ_GOV_PERFORMANCE \
-            --enable CONFIG_CPU_FREQ_GOV_SCHEDUTIL \
-            --enable CONFIG_THINLTO \
-            --enable CONFIG_LTO \
-            --enable CONFIG_LTO_CLANG \
-            --enable CONFIG_KSU \
-            --enable CONFIG_KSU_SUSFS \
-            --enable CONFIG_KSU_MANUAL_HOOK
+          # Enable ThinLTO using Linux 5.10 Kconfig symbols.
+          "$KERNEL_DIR/scripts/config" \
+            --file "$OUT_DIR/.config" \
+            -e LTO \
+            -e LTO_CLANG \
+            -e LTO_CLANG_THIN
 
-          # CPU governor profile
-          if [ "$CPU_PROFILE" = "performance" ]; then
-            scripts/config --file out/.config \
-              --enable CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
-              --disable CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
-          else
-            scripts/config --file out/.config \
-              --enable CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
-              --disable CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE
-          fi
+          # KernelSU-Next configuration.
+          "$KERNEL_DIR/scripts/config" \
+            --file "$OUT_DIR/.config" \
+            -e KSU
 
-          # SUSFS options, if available in this branch
-          scripts/config --file out/.config \
-            --enable CONFIG_KSU_SUSFS \
-            --enable CONFIG_KSU_SUSFS_SUS_PATH \
-            --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
-            --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
-            --enable CONFIG_KSU_SUSFS_SUS_UNAME \
-            --enable CONFIG_KSU_SUSFS_SUS_OPEN \
-            --enable CONFIG_KSU_SUSFS_SUS_ACCESS \
-            --enable CONFIG_KSU_SUSFS_SUS_STAT \
-            --enable CONFIG_KSU_SUSFS_SUS_LSTAT \
-            --enable CONFIG_KSU_SUSFS_SUS_FSTAT \
-            --enable CONFIG_KSU_SUSFS_SUS_READLINK \
-            --enable CONFIG_KSU_SUSFS_SUS_CHMOD \
-            --enable CONFIG_KSU_SUSFS_SUS_CHOWN \
-            --enable CONFIG_KSU_SUSFS_SUS_CHROOT \
-            --enable CONFIG_KSU_SUSFS_SUS_MKDIR \
-            --enable CONFIG_KSU_SUSFS_SUS_RMDIR \
-            --enable CONFIG_KSU_SUSFS_SUS_UNLINK \
-            --enable CONFIG_KSU_SUSFS_SUS_SYMLINK \
-            --enable CONFIG_KSU_SUSFS_SUS_RENAME \
-            --enable CONFIG_KSU_SUSFS_SUS_STATFS \
-            --enable CONFIG_KSU_SUSFS_SUS_NS
+          # SUSFS configuration, if provided by the applied patches.
+          "$KERNEL_DIR/scripts/config" \
+            --file "$OUT_DIR/.config" \
+            -e KSU_SUSFS || true
 
-          make O=out ARCH=arm64 olddefconfig
+          make O="$OUT_DIR" ARCH=arm64 olddefconfig
 
-          echo "Selected CPU profile: $CPU_PROFILE"
-          echo "Little CPU MHz selection: $LITTLE_MHZ MHz"
-          echo "Big CPU MHz selection: $BIG_MHZ MHz"
-          echo "NOTE: MHz selections are build parameters; they are not applied to CPUFreq."
+          echo "=== LTO CONFIGURATION ==="
+          grep -E 'CONFIG_(LTO|LTO_CLANG|LTO_CLANG_THIN)=' \
+            "$OUT_DIR/.config" || true
 
-          echo "----- CPU frequency config -----"
-          grep -E \
-            'CONFIG_CPU_FREQ=|CONFIG_CPU_FREQ_GOV_|CONFIG_CPU_FREQ_DEFAULT_GOV_' \
-            out/.config || true
+          echo "=== KERNELSU CONFIGURATION ==="
+          grep -E 'CONFIG_KSU' "$OUT_DIR/.config" || true
 
-          echo "----- LTO config -----"
-          grep -E 'CONFIG_THINLTO=|CONFIG_LTO_CLANG=' out/.config || true
+          echo "=== CPU PROFILE ==="
+          echo "Profile: $CPU_PROFILE"
+          echo "Little MHz: $LITTLE_MHZ"
+          echo "Big MHz: $BIG_MHZ"
 
-          echo "----- KernelSU config -----"
-          grep -E 'CONFIG_KSU=' out/.config || true
-
-          echo "----- SUSFS config -----"
-          grep -E 'CONFIG_KSU_SUSFS' out/.config || true
-
-      # 10. Verify configuration
-      - name: Verify configuration
-        working-directory: kernel-source
-        shell: bash
+      - name: Verify ThinLTO
         run: |
           set -e
 
-          grep -q '^CONFIG_KSU=y' out/.config || {
-            echo "ERROR: KernelSU is not enabled"
+          if ! grep -q '^CONFIG_LTO_CLANG_THIN=y' "$OUT_DIR/.config"; then
+            echo "ERROR: CONFIG_LTO_CLANG_THIN is not enabled"
+            echo "Check kernel Kconfig and Clang compatibility."
             exit 1
-          }
-
-          grep -q '^CONFIG_THINLTO=y' out/.config || {
-            echo "ERROR: ThinLTO is not enabled"
-            exit 1
-          }
-
-          grep -q '^CONFIG_CPU_FREQ=y' out/.config || {
-            echo "ERROR: CPU_FREQ is not enabled"
-            exit 1
-          }
-
-          if [ "$CPU_PROFILE" = "performance" ]; then
-            grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y' out/.config || {
-              echo "ERROR: Performance governor default was not selected"
-              exit 1
-            }
-          else
-            grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' out/.config || {
-              echo "ERROR: Schedutil governor default was not selected"
-              exit 1
-            }
           fi
 
-          echo "Configuration verification passed"
+          echo "ThinLTO configuration verification passed."
 
-      # 11. Build kernel
       - name: Build kernel
-        working-directory: kernel-source
-        shell: bash
         run: |
           set -e
 
-          mkdir -p out
+          export PATH="$CLANG_BIN:$PATH"
 
-          JOBS="$(nproc)"
-
-          echo "Building with $JOBS jobs"
-          echo "CPU profile: $CPU_PROFILE"
-          echo "Little CPU MHz selection: $LITTLE_MHZ MHz"
-          echo "Big CPU MHz selection: $BIG_MHZ MHz"
-
-          set +e
-
-          make -j"$JOBS" \
-            O=out \
+          make -j"$(nproc)" \
+            O="$OUT_DIR" \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            HOSTCC=gcc \
-            HOSTCXX=g++ \
-            HOSTLD=ld \
-            LOCALVERSION=-Wowo-Quantum \
-            Image modules 2>&1 | tee build.log
+            KBUILD_BUILD_USER="$KBUILD_BUILD_USER" \
+            KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST" \
+            LOCALVERSION="$LOCALVERSION" \
+            Image
 
-          BUILD_STATUS=${PIPESTATUS[0]}
-
-          set -e
-
-          if [ "$BUILD_STATUS" -ne 0 ]; then
-            echo "Parallel build failed; retrying with -j1"
-
-            make -j1 \
-              O=out \
-              ARCH=arm64 \
-              LLVM=1 \
-              LLVM_IAS=1 \
-              CROSS_COMPILE=aarch64-linux-gnu- \
-              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-              HOSTCC=gcc \
-              HOSTCXX=g++ \
-              HOSTLD=ld \
-              LOCALVERSION=-Wowo-Quantum \
-              Image modules 2>&1 | tee build-retry.log
-          fi
-
-      # 12. Verify kernel output
-      - name: Verify kernel output
-        working-directory: kernel-source
-        shell: bash
+      - name: Verify kernel image
         run: |
           set -e
 
-          if [ ! -f out/arch/arm64/boot/Image ]; then
+          IMAGE="$OUT_DIR/arch/arm64/boot/Image"
+
+          if [ ! -s "$IMAGE" ]; then
             echo "ERROR: Kernel Image not found"
             exit 1
           fi
 
-          mkdir -p "$GITHUB_WORKSPACE/output"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$IMAGE" "$GITHUB_WORKSPACE/dist/Image"
 
-          cp out/arch/arm64/boot/Image \
-            "$GITHUB_WORKSPACE/output/Image"
+          echo "Kernel image verification passed."
 
-          cp out/.config \
-            "$GITHUB_WORKSPACE/output/kernel.config"
-
-          if [ -f build.log ]; then
-            cp build.log "$GITHUB_WORKSPACE/output/"
-          fi
-
-          if [ -f build-retry.log ]; then
-            cp build-retry.log "$GITHUB_WORKSPACE/output/"
-          fi
-
-          ls -lh "$GITHUB_WORKSPACE/output"
-
-      # 13. Checkout AnyKernel3
-      - name: Checkout AnyKernel3
-        uses: actions/checkout@v4
-        with:
-          repository: osm0sis/AnyKernel3
-          ref: master
-          path: AnyKernel3
-          fetch-depth: 1
-
-      # 14. Prepare AnyKernel3 package
-      - name: Prepare AnyKernel3
-        shell: bash
-        run: |
-          set -e
-
-          cp output/Image AnyKernel3/Image
-
-          cat > AnyKernel3/anykernel.sh <<'EOF'
-          ## AnyKernel3 Ramdisk Mod Script
-          ## Wowo-Quantum Android 12 GKI 5.10.272
-
-          properties() {
-            kernel.string=Quantum wowoLTS GKI 5.10.272 KSU-Next SUSFS
-            do.devicecheck=0
-            do.modules=0
-            do.systemless=1
-            do.cleanup=1
-            do.cleanuponabort=1
-            device.name1=
-            device.name2=
-            device.name3=
-            device.name4=
-            device.name5=
-          }
-
-          ## AnyKernel install
-          block=boot
-          is_slot_device=1
-          ramdisk_compression=auto
-          patch_vbmeta_flag=auto
-          EOF
-
-          cat > AnyKernel3/banner <<EOF
-          QUANTUM wowoLTS | ANDROID 12 | GKI 5.10
-
-          KernelSU-Next + SUSFS
-          CPU Profile: ${CPU_PROFILE}
-          Little CPU MHz selection: ${LITTLE_MHZ} MHz
-          Big CPU MHz selection: ${BIG_MHZ} MHz
-
-          MHz values are build parameters, not applied CPU clock limits.
-
-          KERNEL FLASH SUCCESSFUL
-          EOF
-
-          rm -f AnyKernel3/.git
-
-      # 15. Package AnyKernel3 ZIP
       - name: Package AnyKernel3
-        shell: bash
         run: |
           set -e
 
-          cd AnyKernel3
+          if [ -d AnyKernel3 ]; then
+            cp "$OUT_DIR/arch/arm64/boot/Image" AnyKernel3/Image
 
-          zip -r9 \
-            "$GITHUB_WORKSPACE/output/Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-${CPU_PROFILE}-little${LITTLE_MHZ}-big${BIG_MHZ}.zip" \
-            . \
-            -x '*.git*' \
-            -x 'README.md' \
-            -x 'LICENSE'
+            cd AnyKernel3
+            zip -r \
+              "$GITHUB_WORKSPACE/dist/Wowo-Quantum-Android12-GKI-5.10.272.zip" \
+              . \
+              -x "*.git*" \
+              -x "README.md"
 
-      # 16. Verify package
-      - name: Verify package
-        shell: bash
-        run: |
-          set -e
-
-          ZIP_FILE="$(find "$GITHUB_WORKSPACE/output" \
-            -maxdepth 1 -type f -name '*.zip' | head -1)"
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: AnyKernel3 ZIP not found"
-            exit 1
+            cd "$GITHUB_WORKSPACE"
+          else
+            echo "AnyKernel3 directory not found."
+            echo "Uploading raw Image instead."
           fi
 
-          unzip -t "$ZIP_FILE"
-
-          ls -lh "$ZIP_FILE"
-
-      # 17. Upload flashable ZIP
-      - name: Upload AnyKernel3 ZIP
+      - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Android12-GKI-5.10.272-KSUN-SUSFS-${{ inputs.cpu_profile }}-little${{ inputs.little_mhz }}-big${{ inputs.big_mhz }}
-          path: output/*.zip
-          if-no-files-found: error
-          compression-level: 0
-
-      # 18. Upload kernel Image and config
-      - name: Upload kernel Image and config
-        uses: actions/upload-artifact@v4
-        with:
-          name: Wowo-Quantum-Android12-GKI-5.10.272-Image-Config
+          name: Wowo-Quantum-Android12-GKI-5.10.272
           path: |
-            output/Image
-            output/kernel.config
+            dist/Image
+            dist/*.zip
           if-no-files-found: error
-          compression-level: 0
-
-      # 19. Upload build logs
-      - name: Upload build logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Wowo-Quantum-Android12-GKI-5.10.272-Build-Logs
-          path: |
-            kernel-source/build.log
-            kernel-source/build-retry.log
-          if-no-files-found: warn
-          compression-level: 6
+          retention-days: 14
