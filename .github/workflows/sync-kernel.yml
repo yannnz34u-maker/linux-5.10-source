@@ -9,6 +9,9 @@ on:
       susfs_branch:
         description: "SUSFS branch (simonpunk/susfs4ksu)"
         default: "gki-android12-5.10"
+      neutron_tag:
+        description: "Neutron Clang release tag (clang-build-catalogue)"
+        default: "06092026"
 
 permissions:
   contents: read
@@ -24,8 +27,10 @@ jobs:
       KERNEL_BRANCH: main
       KERNEL_VERSION: "5.10.272"
 
-      CLANG_VERSION: clang-r416183b
-      CLANG_BRANCH: android12-release
+      # Neutron Clang (24.0.0git) dari Neutron-Toolchains/clang-build-catalogue.
+      # Tag bisa diganti lewat input neutron_tag saat menjalankan workflow.
+      NEUTRON_TAG: ${{ inputs.neutron_tag }}
+      NEUTRON_REPO: Neutron-Toolchains/clang-build-catalogue
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
@@ -157,42 +162,84 @@ jobs:
             gcc-arm-linux-gnueabi
 
       # --------------------------------------------------
-      # 5. Download AOSP Clang
+      # 5. Download Neutron Clang
       # --------------------------------------------------
-      - name: Download AOSP Clang 12
+      - name: Download Neutron Clang
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
+          TOOLCHAIN_DIR="$HOME/toolchains/neutron-clang-$NEUTRON_TAG"
+          ARCHIVE_DIR="$RUNNER_TEMP/neutron-archive"
 
-          mkdir -p "$TOOLCHAIN_DIR"
-          cd "$TOOLCHAIN_DIR"
+          rm -rf "$TOOLCHAIN_DIR" "$ARCHIVE_DIR"
+          mkdir -p "$TOOLCHAIN_DIR" "$ARCHIVE_DIR"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
+          echo "Neutron Clang tag: $NEUTRON_TAG"
 
-          echo "Downloading AOSP Clang:"
-          echo "$CLANG_URL"
+          OK=0
 
-          curl -L --fail --retry 5 \
-            "$CLANG_URL" \
-            -o clang.tar.gz
+          # Method 1: GitHub CLI (nama asset dicari otomatis)
+          if gh release download "$NEUTRON_TAG" \
+               --repo "$NEUTRON_REPO" \
+               --pattern '*.tar.zst' \
+               --dir "$ARCHIVE_DIR"; then
+            OK=1
+          fi
 
-          tar -xzf clang.tar.gz
-          rm -f clang.tar.gz
+          # Method 2: direct URL (fallback)
+          if [[ "$OK" -ne 1 ]]; then
+            URL="https://github.com/$NEUTRON_REPO/releases/download/$NEUTRON_TAG/neutron-clang-$NEUTRON_TAG.tar.zst"
+            echo "Downloading: $URL"
 
-          if [[ ! -x "$TOOLCHAIN_DIR/bin/clang" ]]; then
-            echo "::error::Clang executable not found"
+            if curl -L --fail --retry 5 --retry-delay 3 \
+                 "$URL" \
+                 -o "$ARCHIVE_DIR/neutron-clang-$NEUTRON_TAG.tar.zst"; then
+              OK=1
+            fi
+          fi
+
+          if [[ "$OK" -ne 1 ]]; then
+            echo "::error::Failed to download Neutron Clang $NEUTRON_TAG"
             exit 1
           fi
 
+          ARCHIVE="$(find "$ARCHIVE_DIR" -type f -name '*.tar.zst' | head -n 1)"
+
+          echo "Extracting: $ARCHIVE"
+          ls -lh "$ARCHIVE"
+
+          tar -I zstd -xf "$ARCHIVE" -C "$TOOLCHAIN_DIR"
+          rm -rf "$ARCHIVE_DIR"
+
+          CLANG_BIN="$(
+            find "$TOOLCHAIN_DIR" \
+              -maxdepth 3 \
+              \( -type f -o -type l \) \
+              -name clang \
+              -path '*/bin/*' \
+              -print \
+              -quit
+          )"
+
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "::error::clang executable not found in Neutron toolchain"
+            exit 1
+          fi
+
+          CLANG_BIN_DIR="$(dirname "$CLANG_BIN")"
+
+          echo "Clang bin dir: $CLANG_BIN_DIR"
+
           echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
-          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+          echo "$CLANG_BIN_DIR" >> "$GITHUB_PATH"
 
       # --------------------------------------------------
       # 6. Verify Compiler
       # --------------------------------------------------
-      - name: Verify AOSP Clang
+      - name: Verify Neutron Clang
         shell: bash
         run: |
           set -euo pipefail
@@ -380,6 +427,10 @@ jobs:
             echo "::warning::ThinLTO option not found"
           fi
 
+          # Clang baru + source 5.10 -> jangan gagal karena warning baru
+          ./scripts/config --file "$CONFIG_FILE" \
+            -d WERROR
+
           # Keep kernel stack protection
           if grep -Rqs '^config STACKPROTECTOR' \
             arch/Kconfig security/Kconfig; then
@@ -457,7 +508,7 @@ jobs:
 
           echo "===== BUILD INFORMATION ====="
           echo "Kernel: $KERNEL_VERSION"
-          echo "Compiler: $CLANG_VERSION"
+          echo "Compiler: Neutron Clang $NEUTRON_TAG"
           echo "Localversion: $LOCALVERSION"
           echo "Build jobs: $(nproc)"
 
