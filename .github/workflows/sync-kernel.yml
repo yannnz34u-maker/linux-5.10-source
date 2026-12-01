@@ -51,8 +51,8 @@ on:
           - "1600"
           - "1800"
           - "2000"
-          - "2200"
-        default: "2200"
+          - "2300"
+        default: "2300"
 
 permissions:
   contents: read
