@@ -11,7 +11,6 @@ on:
           - next
           - ksu
           - kowsu
-          - sukisu-ultra
           - sukisu-nova
           - bakasu
           - finasu
@@ -197,15 +196,10 @@ jobs:
               REPO="https://github.com/KOWX712/KernelSU.git"
               SUSFS_BUILTIN=no
               ;;
-            sukisu-ultra)
-              NAME="SukiSU-Ultra"
-              TAG="SUKISU"
-              REPO="https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
-              BRANCH="builtin"
-              ;;
             sukisu-nova)
               NAME="SukiSU-Nova"
               TAG="NOVA"
+              REPO="https://github.com/SukiSU-Nova/SukiSU-Nova.git"
               BRANCH="builtin"
               ;;
             bakasu)
@@ -370,9 +364,16 @@ jobs:
           cd "$KERNEL_DIR"
 
           # Full clone (tanpa --depth) supaya KSU_VERSION kehitung bener
-          if [[ -n "$KSU_BRANCH" ]]; then
+          # Kalau branch yang diminta tidak ada di repo, pakai branch default
+          # repo (biasanya yang terbaru) supaya tidak perlu cari manual.
+          if [[ -n "$KSU_BRANCH" ]] &&
+             git ls-remote --exit-code --heads "$KSU_REPO" "$KSU_BRANCH" \
+               > /dev/null 2>&1; then
             git clone --branch "$KSU_BRANCH" "$KSU_REPO" KernelSU
           else
+            if [[ -n "$KSU_BRANCH" ]]; then
+              echo "::warning::Branch '$KSU_BRANCH' tidak ada di $KSU_REPO, pakai branch default"
+            fi
             git clone "$KSU_REPO" KernelSU
           fi
 
