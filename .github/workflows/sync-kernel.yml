@@ -30,15 +30,15 @@ on:
         type: boolean
         default: true
       bore_patch_url:
-        description: "URL raw patch BORE versi CFS. Kosong = wowo-patches/bore.patch di repo kernel. Default: BORE CFS untuk 5.15 (terdekat dengan 5.10)"
+        description: "(Opsional) URL raw patch BORE. Kosong = otomatis dari firelzrd/bore-scheduler"
         required: false
-        default: "https://raw.githubusercontent.com/CachyOS/kernel-patches/master/5.15/sched/0001-bore.patch"
+        default: ""
       enable_bbrv3:
         description: "Aktifkan BBR sebagai default congestion control (v3 kalau patch terpasang)"
         type: boolean
         default: true
       bbrv3_patch_url:
-        description: "(Opsional) URL raw patch BBRv3. Kosong = pakai wowo-patches/bbrv3.patch di repo kernel"
+        description: "(Opsional) URL raw patch BBRv3. Kosong = otomatis dari WildKernels/kernel_patches"
         required: false
         default: ""
 
@@ -65,6 +65,9 @@ jobs:
 
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
       SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+
+      BORE_REPO: https://github.com/firelzrd/bore-scheduler.git
+      WILD_PATCHES_REPO: https://github.com/WildKernels/kernel_patches.git
 
       ENABLE_BORE: ${{ inputs.enable_bore }}
       BORE_PATCH_URL: ${{ inputs.bore_patch_url }}
@@ -173,6 +176,7 @@ jobs:
           set -euo pipefail
 
           SUSFS_BUILTIN=yes
+          USE_RELEASE=no
           BRANCH=""
           REPO=""
 
@@ -180,14 +184,14 @@ jobs:
             next)
               NAME="KernelSU-Next"
               TAG="KSUN"
-              REPO="https://github.com/pershoot/KernelSU-Next.git"
-              BRANCH="dev-susfs"
+              REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
+              USE_RELEASE=yes
               ;;
             ksu)
               NAME="KernelSU"
               TAG="KSU"
               REPO="https://github.com/tiann/KernelSU.git"
-              BRANCH="main"
+              USE_RELEASE=yes
               SUSFS_BUILTIN=no
               ;;
             kowsu)
@@ -224,6 +228,7 @@ jobs:
 
           if [[ -n "$KSU_BRANCH_INPUT" ]]; then
             BRANCH="$KSU_BRANCH_INPUT"
+            USE_RELEASE=no
           fi
 
           if [[ -z "$REPO" ]]; then
@@ -237,12 +242,14 @@ jobs:
             echo "KSU_REPO=$REPO"
             echo "KSU_BRANCH=$BRANCH"
             echo "KSU_SUSFS_BUILTIN=$SUSFS_BUILTIN"
+            echo "KSU_USE_RELEASE=$USE_RELEASE"
           } >> "$GITHUB_ENV"
 
           echo "===== KSU VARIANT ====="
           echo "Name          : $NAME"
           echo "Repo          : $REPO"
           echo "Branch        : ${BRANCH:-<default>}"
+          echo "Latest release: $USE_RELEASE"
           echo "SUSFS builtin : $SUSFS_BUILTIN"
 
       # --------------------------------------------------
@@ -358,23 +365,75 @@ jobs:
       # --------------------------------------------------
       - name: Integrate ${{ inputs.ksu_variant }}
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           cd "$KERNEL_DIR"
 
+          has_susfs() {
+            grep -rqsE '^config KSU_SUSFS$' --include='Kconfig*' \
+              KernelSU/kernel
+          }
+
+          latest_release_tag() {
+            local slug="${KSU_REPO#https://github.com/}"
+            slug="${slug%.git}"
+            local tag=""
+
+            tag="$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$slug/releases/latest" \
+              | python3 -c 'import sys,json; print(json.load(sys.stdin).get("tag_name",""))' \
+              2>/dev/null || true)"
+
+            if [[ -z "$tag" ]]; then
+              tag="$(git ls-remote --tags --refs "$KSU_REPO" \
+                | awk '{print $2}' | sed 's#refs/tags/##' \
+                | grep -E '^v?[0-9]+(\.[0-9]+)*$' \
+                | sort -V | tail -n1 || true)"
+            fi
+
+            echo "$tag"
+          }
+
           # Full clone (tanpa --depth) supaya KSU_VERSION kehitung bener
-          # Kalau branch yang diminta tidak ada di repo, pakai branch default
-          # repo (biasanya yang terbaru) supaya tidak perlu cari manual.
-          if [[ -n "$KSU_BRANCH" ]] &&
-             git ls-remote --exit-code --heads "$KSU_REPO" "$KSU_BRANCH" \
-               > /dev/null 2>&1; then
+          REF=""
+          if [[ "$KSU_USE_RELEASE" == "yes" ]]; then
+            REF="$(latest_release_tag)"
+            if [[ -z "$REF" ]]; then
+              echo "::warning::Release terbaru $KSU_REPO tidak ketemu, pakai branch default"
+            fi
+          fi
+
+          if [[ -n "$REF" ]]; then
+            git clone "$KSU_REPO" KernelSU
+            git -C KernelSU checkout --quiet "$REF"
+            echo "Release terbaru: $REF"
+          elif [[ -n "$KSU_BRANCH" ]] &&
+               git ls-remote --exit-code --heads "$KSU_REPO" "$KSU_BRANCH" \
+                 > /dev/null 2>&1; then
             git clone --branch "$KSU_BRANCH" "$KSU_REPO" KernelSU
           else
+            # Branch yang diminta tidak ada -> branch default repo (terbaru)
             if [[ -n "$KSU_BRANCH" ]]; then
               echo "::warning::Branch '$KSU_BRANCH' tidak ada di $KSU_REPO, pakai branch default"
             fi
             git clone "$KSU_REPO" KernelSU
+          fi
+
+          # KernelSU-Next resmi belum tentu membawa SUSFS (build SUSFS-nya
+          # ada di fork pershoot). Kalau tidak ada dan kamu tidak override
+          # repo/branch, pindah ke pershoot/dev-susfs. Manager-nya sama.
+          if [[ "$KSU_VARIANT" == "next" &&
+                -z "$KSU_REPO_INPUT" && -z "$KSU_BRANCH_INPUT" ]] &&
+             ! has_susfs; then
+            echo "::warning::KernelSU-Next resmi tidak membawa SUSFS, fallback ke pershoot/KernelSU-Next (dev-susfs)"
+            rm -rf KernelSU
+            KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
+            git clone --branch dev-susfs "$KSU_REPO" KernelSU
           fi
 
           echo "===== $KSU_NAME ====="
@@ -453,6 +512,16 @@ jobs:
           # tanpa SUSFS di sisi KSU.
           echo "KSU_SUSFS_PATCHED=no" >> "$GITHUB_ENV"
 
+          # Deteksi otomatis: apakah KSU yang dipakai sudah membawa SUSFS
+          if grep -rqsE '^config KSU_SUSFS$' --include='Kconfig*' \
+               KernelSU/kernel; then
+            KSU_SUSFS_BUILTIN=yes
+          else
+            KSU_SUSFS_BUILTIN=no
+          fi
+          echo "KSU_SUSFS_BUILTIN=$KSU_SUSFS_BUILTIN" >> "$GITHUB_ENV"
+          echo "SUSFS builtin di $KSU_NAME: $KSU_SUSFS_BUILTIN"
+
           if [[ "$KSU_SUSFS_BUILTIN" == "no" ]]; then
             KSU_PATCH="$SUSFS_DIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
 
@@ -491,12 +560,14 @@ jobs:
           grep -rn 'SUSFS_LOGI_RL' fs/susfs.c include/linux/susfs*.h | head -20
 
       # --------------------------------------------------
-      # 10b. Apply BORE + BBRv3 patches (best-effort)
+      # 10b. Apply BORE + BBRv3 patches (best-effort, all-or-nothing)
       # --------------------------------------------------
-      # Patch diambil dari URL input, atau dari file di repo kernel:
-      #   wowo-patches/bore.patch
-      #   wowo-patches/bbrv3.patch
-      # Kalau patch tidak ada / tidak cocok -> warning, build lanjut tanpa fitur itu.
+      # BORE : patch CFS dari firelzrd/bore-scheduler (BORE 7.0 butuh EEVDF,
+      #        tidak bisa di 5.10, jadi dipilih patch CFS legacy terdekat).
+      # BBRv3: patch dari WildKernels/kernel_patches.
+      # Override: wowo-patches/bore.patch, wowo-patches/bbrv3.patch di repo
+      # kernel, atau input URL. Gagal -> semua perubahan patch itu dibatalkan,
+      # build lanjut tanpa fitur tersebut.
       - name: Apply BORE + BBRv3 Patches
         shell: bash
         run: |
@@ -506,70 +577,179 @@ jobs:
 
           BORE_APPLIED=no
           BBRV3_APPLIED=no
+          PATCH_WORK="$RUNNER_TEMP/extra-patches"
+          mkdir -p "$PATCH_WORK"
 
-          apply_patch() {
-            local name="$1" url="$2" local_file="$3"
-            local file="$RUNNER_TEMP/$name.patch"
+          # apply_series NAME FILE...
+          # Semua-atau-tidak-sama-sekali: kalau satu patch gagal, file yang
+          # disentuh dikembalikan seperti semula.
+          apply_series() {
+            local name="$1"; shift
+            local backup="$PATCH_WORK/$name-backup"
+            local list="$PATCH_WORK/$name-files.txt"
+            local log="$PATCH_WORK/$name.log"
+            local f p
 
-            # Patch di repo kernel (wowo-patches/) menang atas URL,
-            # jadi patch hasil adaptasi 5.10 bisa langsung dipakai.
-            if [[ -f "$local_file" ]]; then
-              echo "$name: pakai patch lokal ${local_file#$KERNEL_DIR/}"
-              cp "$local_file" "$file"
-            elif [[ -n "$url" ]]; then
-              echo "$name: download $url"
-              curl -L --fail --retry 3 "$url" -o "$file" || {
-                echo "::warning::$name: download patch gagal ($url)"
+            rm -rf "$backup"
+            mkdir -p "$backup"
+            : > "$log"
+
+            cat "$@" | { grep -E '^\+\+\+ ' || true; } | { grep -v '/dev/null' || true; } \
+              | sed -E 's#^\+\+\+ [^/]+/##; s#[[:space:]].*$##' \
+              | sort -u > "$list"
+
+            while IFS= read -r f; do
+              [[ -z "$f" ]] && continue
+              if [[ -e "$f" ]]; then
+                mkdir -p "$backup/$(dirname "$f")"
+                cp -a "$f" "$backup/$f"
+              fi
+            done < "$list"
+
+            for p in "$@"; do
+              echo "--- $(basename "$p")" >> "$log"
+              if ! patch -p1 --forward -F3 --no-backup-if-mismatch \
+                   < "$p" >> "$log" 2>&1; then
+                echo "::warning::$name: $(basename "$p") tidak cocok dengan kernel $KERNEL_VERSION, semua patch $name dibatalkan"
+                echo "::group::log patch $name"
+                cat "$log"
+                echo "::endgroup::"
+
+                while IFS= read -r f; do
+                  [[ -z "$f" ]] && continue
+                  if [[ -e "$backup/$f" ]]; then
+                    cp -a "$backup/$f" "$f"
+                  else
+                    rm -f "$f"
+                  fi
+                done < "$list"
+                find . \( -name '*.rej' -o -name '*.orig' \) -delete
                 return 1
-              }
-            else
-              echo "::warning::$name: patch tidak ada. Isi input URL atau taruh di ${local_file#$KERNEL_DIR/}. Dilewati."
-              return 1
-            fi
-
-            # Coba fuzz normal dulu, lalu fuzz 3 (patch 5.15 -> 5.10 Android
-            # sering meleset konteksnya karena ada vendor hook di fair.c).
-            local fuzz=""
-            for F in 2 3; do
-              if patch -p1 --forward -F"$F" --dry-run \
-                   < "$file" > "$RUNNER_TEMP/$name.dry" 2>&1; then
-                fuzz="$F"
-                break
               fi
             done
 
-            if [[ -z "$fuzz" ]]; then
-              echo "::warning::$name: patch tidak cocok dengan kernel $KERNEL_VERSION, dilewati"
-              echo "::group::dry-run $name (hunk yang gagal)"
-              cat "$RUNNER_TEMP/$name.dry"
-              echo "::endgroup::"
-              return 1
-            fi
-
-            patch -p1 --forward -F"$fuzz" --no-backup-if-mismatch \
-              < "$file" || return 1
-
-            if find . -name '*.rej' -print -quit | grep -q .; then
-              echo "::error::$name: ada hunk reject setelah apply, source sudah setengah ter-patch"
-              find . -name '*.rej' -print
-              exit 1
-            fi
-
-            echo "$name: patch applied (fuzz $fuzz)."
+            echo "$name: $# patch applied."
             return 0
           }
 
+          fetch_url() {
+            curl -L --fail --retry 3 -sS "$1" -o "$2"
+          }
+
+          # ---------------- BORE ----------------
+          pick_bore() {
+            BORE_FILES=()
+
+            if [[ -f "$KERNEL_DIR/wowo-patches/bore.patch" ]]; then
+              echo "bore: pakai patch lokal wowo-patches/bore.patch"
+              BORE_FILES=("$KERNEL_DIR/wowo-patches/bore.patch")
+              return 0
+            fi
+
+            if [[ -n "$BORE_PATCH_URL" ]]; then
+              echo "bore: download $BORE_PATCH_URL"
+              if fetch_url "$BORE_PATCH_URL" "$PATCH_WORK/bore.patch"; then
+                BORE_FILES=("$PATCH_WORK/bore.patch")
+                return 0
+              fi
+              echo "::warning::bore: download URL gagal, coba repo firelzrd"
+            fi
+
+            local repo="$PATCH_WORK/bore-scheduler"
+            if git clone --depth 1 "$BORE_REPO" "$repo" > /dev/null 2>&1; then
+              echo "bore: kandidat patch CFS di $BORE_REPO"
+              local all
+              all="$(cd "$repo" && find . -type f \( -name '*.patch' -o -name '*.diff' \) \
+                | grep -E '5\.1[05]' \
+                | grep -ivE '(^|[^a-z])rt[0-9]|xanmod|cacule|tkg|prjc' \
+                | sort -V || true)"
+              echo "${all:-<tidak ada>}"
+
+              local chosen=""
+              chosen="$(echo "$all" | grep -E '5\.10' | tail -n1 || true)"
+              if [[ -z "$chosen" ]]; then
+                chosen="$(echo "$all" | grep -E '5\.15' | tail -n1 || true)"
+              fi
+
+              if [[ -n "$chosen" ]]; then
+                echo "bore: pilih $chosen"
+                BORE_FILES=("$repo/${chosen#./}")
+                return 0
+              fi
+            else
+              echo "::warning::bore: clone $BORE_REPO gagal"
+            fi
+
+            return 1
+          }
+
+          # ---------------- BBRv3 ----------------
+          pick_bbrv3() {
+            BBR_FILES=()
+
+            if [[ -f "$KERNEL_DIR/wowo-patches/bbrv3.patch" ]]; then
+              echo "bbrv3: pakai patch lokal wowo-patches/bbrv3.patch"
+              BBR_FILES=("$KERNEL_DIR/wowo-patches/bbrv3.patch")
+              return 0
+            fi
+
+            if [[ -n "$BBRV3_PATCH_URL" ]]; then
+              echo "bbrv3: download $BBRV3_PATCH_URL"
+              if fetch_url "$BBRV3_PATCH_URL" "$PATCH_WORK/bbrv3.patch"; then
+                BBR_FILES=("$PATCH_WORK/bbrv3.patch")
+                return 0
+              fi
+              echo "::warning::bbrv3: download URL gagal, coba repo WildKernels"
+            fi
+
+            local repo="$PATCH_WORK/wild-kernel-patches"
+            if git clone --depth 1 "$WILD_PATCHES_REPO" "$repo" > /dev/null 2>&1; then
+              echo "bbrv3: kandidat patch di $WILD_PATCHES_REPO"
+              local all
+              all="$(cd "$repo" && find . -type f \( -name '*.patch' -o -name '*.diff' \) \
+                | grep -i 'bbr' | sort -V || true)"
+              echo "${all:-<tidak ada>}"
+
+              local chosen=""
+              chosen="$(echo "$all" | grep -E '5\.10' || true)"
+              if [[ -z "$chosen" ]]; then
+                # patch tanpa penanda versi kernel (berlaku umum)
+                chosen="$(echo "$all" | grep -vE '5\.4|5\.15|6\.[0-9]|android1[3-9]' || true)"
+              fi
+
+              if [[ -n "$chosen" ]]; then
+                echo "bbrv3: pilih:"
+                echo "$chosen"
+                local c
+                while IFS= read -r c; do
+                  [[ -z "$c" ]] && continue
+                  BBR_FILES+=("$repo/${c#./}")
+                done <<< "$chosen"
+                return 0
+              fi
+            else
+              echo "::warning::bbrv3: clone $WILD_PATCHES_REPO gagal"
+            fi
+
+            return 1
+          }
+
+          BORE_FILES=()
+          BBR_FILES=()
+
           if [[ "$ENABLE_BORE" == "true" ]]; then
-            if apply_patch bore "$BORE_PATCH_URL" \
-                 "$KERNEL_DIR/wowo-patches/bore.patch"; then
+            if pick_bore && apply_series bore "${BORE_FILES[@]}"; then
               BORE_APPLIED=yes
+            else
+              echo "::warning::BORE dilewati, build lanjut tanpa BORE"
             fi
           fi
 
           if [[ "$ENABLE_BBRV3" == "true" ]]; then
-            if apply_patch bbrv3 "$BBRV3_PATCH_URL" \
-                 "$KERNEL_DIR/wowo-patches/bbrv3.patch"; then
+            if pick_bbrv3 && apply_series bbrv3 "${BBR_FILES[@]}"; then
               BBRV3_APPLIED=yes
+            else
+              echo "::warning::BBRv3 dilewati, yang aktif BBR v1 bawaan kernel"
             fi
           fi
 
