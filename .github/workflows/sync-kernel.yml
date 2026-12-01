@@ -1,4 +1,5 @@
-name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS + BORE)
+
+name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS + LTO)
 
 on:
   workflow_dispatch:
@@ -6,9 +7,26 @@ on:
       ksun_branch:
         description: "KernelSU-Next branch"
         default: "dev-susfs"
+        type: string
       susfs_branch:
-        description: "SUSFS branch (simonpunk/susfs4ksu)"
+        description: "SUSFS branch"
         default: "gki-android12-5.10"
+        type: string
+      pgo_profile_url:
+        description: "Optional compatible Clang PGO profile URL"
+        required: false
+        type: string
+        default: ""
+      bolt_profile_url:
+        description: "Optional BOLT perf profile URL (for analysis)"
+        required: false
+        type: string
+        default: ""
+      enable_mlgo:
+        description: "Try enabling MLGO if compiler supports it"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +52,6 @@ jobs:
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
-
       LOCALVERSION: -Wowo-Quantum
 
       MAKE_FLAGS: >-
@@ -48,6 +65,7 @@ jobs:
         HOSTCXX=g++
         HOSTLD=ld
         LOCALVERSION=-Wowo-Quantum
+        KCFLAGS=-O2
 
     steps:
       # --------------------------------------------------
@@ -68,33 +86,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$GITHUB_WORKSPACE/kernel-source"
 
-          if [[ -f Makefile ]] &&
-             grep -q '^VERSION = 5$' Makefile; then
+          if [[ -f Makefile ]] && grep -q '^VERSION = 5$' Makefile; then
             KERNEL_DIR="$PWD"
           elif [[ -f kernel-5.10-source/Makefile ]]; then
             KERNEL_DIR="$PWD/kernel-5.10-source"
           else
-            KERNEL_DIR="$(find "$PWD" \
-              -mindepth 2 \
-              -maxdepth 5 \
-              -name Makefile \
-              -print \
-              -quit | xargs -r dirname)"
+            KERNEL_DIR="$(find "$PWD" -mindepth 2 -maxdepth 5 \
+              -name Makefile -print -quit | xargs -r dirname)"
           fi
 
-          if [[ -z "${KERNEL_DIR:-}" ||
-                ! -f "$KERNEL_DIR/Makefile" ]]; then
+          if [[ -z "${KERNEL_DIR:-}" || ! -f "$KERNEL_DIR/Makefile" ]]; then
             echo "::error::Kernel Makefile not found"
             exit 1
           fi
 
           echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
-
-          echo "Kernel directory:"
-          echo "$KERNEL_DIR"
+          echo "Kernel directory: $KERNEL_DIR"
 
       # --------------------------------------------------
       # 3. Verify Kernel Version
@@ -103,24 +112,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
           VERSION=$(awk '/^VERSION =/{print $3}' Makefile)
           PATCHLEVEL=$(awk '/^PATCHLEVEL =/{print $3}' Makefile)
           SUBLEVEL=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
-
           KERNEL_VER="$VERSION.$PATCHLEVEL.$SUBLEVEL"
 
           echo "Detected kernel: $KERNEL_VER"
           echo "Required kernel: $KERNEL_VERSION"
 
-          if [[ "$KERNEL_VER" != "$KERNEL_VERSION" ]]; then
+          [[ "$KERNEL_VER" == "$KERNEL_VERSION" ]] || {
             echo "::error::Kernel version mismatch"
             exit 1
-          fi
-
-          echo "Kernel version verified."
+          }
 
       # --------------------------------------------------
       # 4. Install Dependencies
@@ -129,32 +134,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           sudo apt-get update
 
           sudo apt-get install -y \
-            bc \
-            bison \
-            build-essential \
-            ccache \
-            curl \
-            flex \
-            git \
-            libelf-dev \
-            libssl-dev \
-            lld \
-            llvm \
-            lz4 \
-            patch \
-            pahole \
-            python3 \
-            python3-pip \
-            rsync \
-            unzip \
-            zip \
-            zstd \
-            gcc-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabi
+            bc bison build-essential ccache curl flex git \
+            libelf-dev libssl-dev lld llvm lz4 patch pahole \
+            python3 python3-pip rsync unzip zip zstd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       # --------------------------------------------------
       # 5. Download AOSP Clang
@@ -165,19 +151,12 @@ jobs:
           set -euo pipefail
 
           TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
-
           mkdir -p "$TOOLCHAIN_DIR"
           cd "$TOOLCHAIN_DIR"
 
           CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
 
-          echo "Downloading AOSP Clang:"
-          echo "$CLANG_URL"
-
-          curl -L --fail --retry 5 \
-            "$CLANG_URL" \
-            -o clang.tar.gz
-
+          curl -L --fail --retry 5 "$CLANG_URL" -o clang.tar.gz
           tar -xzf clang.tar.gz
           rm -f clang.tar.gz
 
@@ -197,19 +176,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "===== CLANG ====="
           clang --version
-
-          echo "===== LLVM AR ====="
           llvm-ar --version
-
-          echo "===== LLVM NM ====="
           llvm-nm --version
-
-          echo "===== LLD ====="
           ld.lld --version
 
-          echo "===== TOOLCHAIN PATH ====="
           command -v clang
           command -v ld.lld
 
@@ -221,39 +192,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "===== CLANG OPTIMIZATION ====="
-          clang -### -O2 -c -x c /dev/null 2>&1 | head -30
+          echo "===== CLANG O2 ====="
+          clang -### -O2 -c -x c /dev/null 2>&1
 
           echo "===== BUILD THREADS ====="
           nproc
 
-          echo "===== LLVM IAS ====="
-          clang --version
+          echo "===== BOLT AVAILABILITY ====="
+          if command -v llvm-bolt >/dev/null 2>&1; then
+            llvm-bolt --version
+          else
+            echo "::warning::llvm-bolt is not installed"
+          fi
+
+          echo "===== PGO PROFILE ====="
+          if [[ -n "${{ inputs.pgo_profile_url }}" ]]; then
+            echo "PGO profile URL provided"
+          else
+            echo "No PGO profile supplied; normal O2 build"
+          fi
+
+          echo "===== MLGO ====="
+          if [[ "${{ inputs.enable_mlgo }}" == "true" ]]; then
+            if clang -mllvm -enable-ml-inliner \
+              -x c -c /dev/null -o /tmp/mlgo-test.o 2>/dev/null; then
+              echo "MLGO option accepted by compiler"
+            else
+              echo "::warning::MLGO unsupported by this Clang build"
+            fi
+          else
+            echo "MLGO disabled"
+          fi
 
       # --------------------------------------------------
-      # 8. Integrate KernelSU-Next (latest)
+      # 8. Integrate KernelSU-Next
       # --------------------------------------------------
       - name: Integrate KernelSU-Next
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
-          # Full clone (tanpa --depth) supaya KSU_VERSION kehitung bener
           git clone --branch "$KSUN_BRANCH" "$KSUN_REPO" KernelSU-Next
 
-          echo "===== KernelSU-Next ====="
-          echo "Repo   : $KSUN_REPO"
-          echo "Branch : $KSUN_BRANCH"
-          echo "Commit : $(git -C KernelSU-Next rev-parse HEAD)"
+          echo "KSU repo: $KSUN_REPO"
+          echo "KSU branch: $KSUN_BRANCH"
+          echo "KSU commit: $(git -C KernelSU-Next rev-parse HEAD)"
 
-          if [[ ! -d KernelSU-Next/kernel ]]; then
+          [[ -d KernelSU-Next/kernel ]] || {
             echo "::error::KernelSU-Next/kernel not found"
             exit 1
-          fi
+          }
 
-          # Sama seperti setup.sh resmi: symlink + Makefile + Kconfig
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
 
           if ! grep -q 'kernelsu' drivers/Makefile; then
@@ -265,19 +255,16 @@ jobs:
               drivers/Kconfig
           fi
 
-          echo "===== drivers/Makefile (tail) ====="
           tail -3 drivers/Makefile
-          echo "===== drivers/Kconfig (kernelsu) ====="
-          grep -n 'kernelsu' drivers/Kconfig
+          grep -n kernelsu drivers/Kconfig
 
       # --------------------------------------------------
-      # 9. Apply SUSFS kernel patch (latest)
+      # 9. Apply SUSFS
       # --------------------------------------------------
       - name: Apply SUSFS
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
           SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
@@ -285,167 +272,103 @@ jobs:
           git clone --depth 1 --branch "$SUSFS_BRANCH" \
             "$SUSFS_REPO" "$SUSFS_DIR"
 
-          echo "===== SUSFS ====="
-          echo "Repo   : $SUSFS_REPO"
-          echo "Branch : $SUSFS_BRANCH"
-          echo "Commit : $(git -C "$SUSFS_DIR" rev-parse HEAD)"
+          echo "SUSFS commit: $(git -C "$SUSFS_DIR" rev-parse HEAD)"
 
-          # File baru SUSFS (fs/ dan include/linux/)
           cp -rv "$SUSFS_DIR"/kernel_patches/fs/. fs/
           cp -rv "$SUSFS_DIR"/kernel_patches/include/linux/. include/linux/
 
-          # Patch utama ke kernel source
-          PATCH_FILE="$(ls "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_*.patch \
-            | head -n1)"
+          PATCH_FILE="$(find "$SUSFS_DIR/kernel_patches" \
+            -maxdepth 1 -name '50_add_susfs_in_*.patch' \
+            -print -quit)"
+
+          [[ -n "$PATCH_FILE" ]] || {
+            echo "::error::SUSFS patch not found"
+            exit 1
+          }
 
           echo "Applying: $PATCH_FILE"
 
-          PATCH_FAILED=0
-          patch -p1 --forward --no-backup-if-mismatch \
-            < "$PATCH_FILE" || PATCH_FAILED=1
+          if ! patch -p1 --forward --no-backup-if-mismatch \
+            < "$PATCH_FILE"; then
+            echo "::error::SUSFS patch failed"
+            exit 1
+          fi
 
-          if [[ "$PATCH_FAILED" -ne 0 ]] ||
-             find . -name '*.rej' -print -quit | grep -q .; then
-            echo "::error::SUSFS patch gagal / ada hunk reject"
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "::error::SUSFS patch has rejected hunks"
             find . -name '*.rej' -print -exec cat {} \;
             exit 1
           fi
 
-          echo "SUSFS patch applied."
+          echo "SUSFS patch applied"
 
-          # Fallback: susfs.c memanggil SUSFS_LOGI_RL tapi makronya tidak
-          # terdefinisi di kombinasi susfs.c/susfs.h ini. #ifndef membuat
-          # aman kalau ternyata sudah ada.
+          # SUSFS_LOGI_RL fallback
           if grep -q 'SUSFS_LOGI_RL' fs/susfs.c; then
             cat > "$RUNNER_TEMP/logi_rl.h" <<'LOGEOF'
-          #pragma clang diagnostic ignored "-Wmacro-redefined"
           #ifndef SUSFS_LOGI_RL
           #define SUSFS_LOGI_RL(fmt, ...) \
             pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, \
               current_uid().val, current->pid, __func__, ##__VA_ARGS__)
           #endif
           LOGEOF
+
             LAST_INC="$(grep -n '^#include' fs/susfs.c | tail -n1 | cut -d: -f1)"
             sed -i "${LAST_INC}r $RUNNER_TEMP/logi_rl.h" fs/susfs.c
-
-            echo "===== susfs.c fallback ====="
-            sed -n "\( ((LAST_INC - 1)), \)((LAST_INC + 8))p" fs/susfs.c
           fi
 
-          echo "===== SUSFS_LOGI_RL definitions ====="
-          grep -rn 'SUSFS_LOGI_RL' fs/susfs.c include/linux/susfs*.h | head -20
+          grep -rn 'SUSFS_LOGI_RL' fs/susfs.c include/linux/susfs*.h \
+            | head -20 || true
 
       # --------------------------------------------------
-      # 9.5. Apply BORE Scheduler (legacy 5.15 → 5.10)
-      # --------------------------------------------------
-      - name: Apply BORE Scheduler (optional)
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cd "$KERNEL_DIR"
-
-          BORE_DIR="$RUNNER_TEMP/bore-scheduler"
-          git clone --depth 1 https://github.com/firelzrd/bore-scheduler.git "$BORE_DIR"
-
-          echo "===== BORE Scheduler ====="
-          echo "Repo   : https://github.com/firelzrd/bore-scheduler"
-          echo "Commit : $(git -C "$BORE_DIR" rev-parse HEAD)"
-
-          # Coba patch legacy 5.15 (paling dekat dengan 5.10)
-          PATCH_FILE="$BORE_DIR/patches/legacy/linux-5.15-bore/0001-linux5.15.y-bore5.1.0.patch"
-
-          if [[ ! -f "$PATCH_FILE" ]]; then
-            echo "::warning::BORE 5.15 patch not found, skip BORE"
-            exit 0
-          fi
-
-          echo "Trying: $PATCH_FILE"
-
-          PATCH_FAILED=0
-          patch -p1 --forward --no-backup-if-mismatch < "$PATCH_FILE" || PATCH_FAILED=1
-
-          if [[ "$PATCH_FAILED" -ne 0 ]] || find . -name '*.rej' -print -quit | grep -q .; then
-            echo "::warning::BORE patch gagal di-backport ke 5.10 (ada reject). Skip BORE."
-            find . -name '*.rej' -delete 2>/dev/null || true
-            # Bersihin partial apply biar clean
-            git checkout -- . 2>/dev/null || true
-            exit 0
-          fi
-
-          # Optional companion patch (constgran)
-          COMPANION="$BORE_DIR/patches/legacy/linux-5.15-bore/0002-constgran-vanilla-max.patch"
-          if [[ -f "$COMPANION" ]]; then
-            echo "Applying companion: $COMPANION"
-            patch -p1 --forward --no-backup-if-mismatch < "$COMPANION" || {
-              echo "::warning::Companion BORE patch gagal, lanjut tanpa companion"
-              find . -name '*.rej' -delete 2>/dev/null || true
-            }
-          fi
-
-          echo "BORE scheduler applied successfully (legacy 5.15 → 5.10)"
-
-      # --------------------------------------------------
-      # 10. Configure GKI Defconfig
+      # 10. Configure GKI Defconfig + Optimizations
       # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
           rm -f localversion localversion.*
           : > .scmversion
 
           make $MAKE_FLAGS gki_defconfig
-
           CONFIG_FILE="out/.config"
 
           # Performance optimization
-          if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
-            arch/Kconfig; then
+          if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' arch/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
               -e CC_OPTIMIZE_FOR_PERFORMANCE
           fi
 
-          if grep -q '^config CC_OPTIMIZE_FOR_SIZE' \
-            arch/Kconfig; then
+          if grep -q '^config CC_OPTIMIZE_FOR_SIZE' arch/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
               -d CC_OPTIMIZE_FOR_SIZE
           fi
 
-          # ThinLTO optimization
-          if grep -Rqs '^config LTO_CLANG_THIN' \
-            arch/Kconfig init/Kconfig; then
-
+          # ThinLTO
+          if grep -Rqs '^config LTO_CLANG_THIN' arch/Kconfig init/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
               -e LTO_CLANG \
               -e LTO_CLANG_THIN \
               -d LTO_CLANG_FULL \
               -d LTO_NONE
-
-            echo "ThinLTO requested."
+            echo "ThinLTO requested"
           else
             echo "::warning::ThinLTO option not found"
           fi
 
-          # Keep kernel stack protection
-          if grep -Rqs '^config STACKPROTECTOR' \
-            arch/Kconfig security/Kconfig; then
+          # Stack protection
+          if grep -Rqs '^config STACKPROTECTOR' arch/Kconfig security/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
               -e STACKPROTECTOR
           fi
 
-          if grep -Rqs '^config STACKPROTECTOR_STRONG' \
-            arch/Kconfig security/Kconfig; then
+          if grep -Rqs '^config STACKPROTECTOR_STRONG' arch/Kconfig security/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
               -e STACKPROTECTOR_STRONG
           fi
 
-          # ---- KernelSU-Next + SUSFS ----
-          # Opsi yang tidak ada di versi SUSFS ini akan dibuang
-          # otomatis oleh olddefconfig.
+          # KernelSU-Next + SUSFS
           ./scripts/config --file "$CONFIG_FILE" \
             -e KPROBES \
             -e HAVE_KPROBES \
@@ -463,45 +386,60 @@ jobs:
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             -e KSU_SUSFS_ENABLE_LOG
 
-          # BORE (kalau patch berhasil)
-          if grep -qE 'config (SCHED_BORE|BORE)' kernel/sched/Kconfig 2>/dev/null || \
-             grep -qE 'CONFIG_(SCHED_)?BORE' kernel/sched/Kconfig 2>/dev/null; then
-            ./scripts/config --file "$CONFIG_FILE" -e SCHED_BORE || \
-            ./scripts/config --file "$CONFIG_FILE" -e BORE || true
-            echo "BORE config enabled (if available)"
+          # Optional PGO profile
+          if [[ -n "${{ inputs.pgo_profile_url }}" ]]; then
+            echo "Downloading PGO profile"
+            curl -L --fail --retry 5 \
+              "${{ inputs.pgo_profile_url }}" \
+              -o "$RUNNER_TEMP/kernel.profdata"
+
+            if [[ ! -s "$RUNNER_TEMP/kernel.profdata" ]]; then
+              echo "::error::PGO profile is empty"
+              exit 1
+            fi
+
+            echo "PGO_PROFILE=$RUNNER_TEMP/kernel.profdata" >> "$GITHUB_ENV"
+            echo "PGO profile downloaded"
+          else
+            echo "PGO profile not supplied; PGO-use disabled"
           fi
 
-          # Apply final Kconfig dependencies
+          # Optional MLGO compiler capability check
+          if [[ "${{ inputs.enable_mlgo }}" == "true" ]]; then
+            if clang -mllvm -enable-ml-inliner \
+              -x c -c /dev/null -o "$RUNNER_TEMP/mlgo-test.o" 2>/dev/null; then
+              echo "MLGO compiler option accepted"
+            else
+              echo "::warning::MLGO not supported by this Clang"
+            fi
+          fi
+
           make $MAKE_FLAGS olddefconfig
 
           echo "===== FINAL CONFIG ====="
-
           grep -E \
-            'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_KPROBES|CONFIG_.*BORE' \
+            'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_KPROBES' \
             "$CONFIG_FILE" || true
 
-          if ! grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE"; then
-            echo "::error::CONFIG_KSU tidak aktif (cek Kconfig/drivers)"
+          grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE" || {
+            echo "::error::CONFIG_KSU is not enabled"
             exit 1
-          fi
+          }
 
-          if ! grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE"; then
-            echo "::error::CONFIG_KSU_SUSFS tidak aktif"
+          grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE" || {
+            echo "::error::CONFIG_KSU_SUSFS is not enabled"
             exit 1
-          fi
+          }
 
-          # SUSFS_LOGI_RL hanya didefinisikan kalau log aktif
           if grep -q 'SUSFS_LOGI_RL' fs/susfs.c &&
              ! grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' "$CONFIG_FILE"; then
-            echo "::error::KSU_SUSFS_ENABLE_LOG harus aktif (susfs.c pakai SUSFS_LOGI_RL)"
+            echo "::error::SUSFS log option must be enabled"
             exit 1
           fi
 
-          if grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE"; then
-            echo "ThinLTO: enabled"
-          else
-            echo "::warning::ThinLTO disabled by Kconfig"
-          fi
+          grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE" \
+            && echo "ThinLTO enabled" \
+            || echo "::warning::ThinLTO disabled by Kconfig"
 
       # --------------------------------------------------
       # 11. Build Kernel
@@ -510,7 +448,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
           echo "===== BUILD INFORMATION ====="
@@ -521,55 +458,33 @@ jobs:
 
           LOG="$GITHUB_WORKSPACE/build.log"
 
-          set +e
-          make -j"$(nproc)" $MAKE_FLAGS \
-            Image modules \
-            2>&1 | tee "$LOG"
-          STATUS=${PIPESTATUS[0]}
-          set -e
-
-          if [[ "$STATUS" -ne 0 ]]; then
-            echo "::group::Error pertama di log (parallel build)"
-            grep -n -m10 -B2 -A8 \
-              -E 'error:|undefined (symbol|reference)|ld.lld: error|\*\*\* \[.*\] Error [0-9]+' \
-              "$LOG" || true
-            echo "::endgroup::"
-
-            # Error pertama jadi annotation merah (kelihatan tanpa buka group)
-            grep -m5 -E 'error:|undefined (symbol|reference)' "$LOG" \
-              | while IFS= read -r L; do echo "::error::${L:0:300}"; done || true
-
-            # Ulang single-job: make lanjut dari target yang gagal,
-            # jadi cepat dan error aslinya muncul di paling bawah.
-            echo "::group::Retry -j1 (error asli)"
-            set +e
-            make -j1 $MAKE_FLAGS Image modules 2>&1 \
-              | tee -a "$LOG" | tail -n 80
-            set -e
-            echo "::endgroup::"
-
-            echo "::error::Kernel build gagal, lihat group 'Retry -j1'"
-            exit 1
+          # Optional PGO-use flags
+          if [[ -n "${PGO_PROFILE:-}" ]]; then
+            echo "Using supplied PGO profile"
+            make -j"$(nproc)" $MAKE_FLAGS \
+              KCFLAGS="-O2 -fprofile-use=$PGO_PROFILE" \
+              Image modules 2>&1 | tee "$LOG"
+          else
+            make -j"$(nproc)" $MAKE_FLAGS \
+              Image modules 2>&1 | tee "$LOG"
           fi
 
       # --------------------------------------------------
-      # 12. Verify Kernel Output
+      # 12. Verify Kernel Output + BOLT Profile
       # --------------------------------------------------
       - name: Verify Kernel Output
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$KERNEL_DIR"
 
           IMAGE="out/arch/arm64/boot/Image"
 
-          if [[ ! -f "$IMAGE" ]]; then
+          [[ -f "$IMAGE" ]] || {
             echo "::error::Kernel Image not found"
             exit 1
-          fi
+          }
 
-          echo "===== IMAGE ====="
           ls -lh "$IMAGE"
           file "$IMAGE"
 
@@ -578,6 +493,18 @@ jobs:
 
           cp "$IMAGE" "$GITHUB_WORKSPACE/Image"
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
+
+          # BOLT profile is collected from a separate device profiling run.
+          if [[ -n "${{ inputs.bolt_profile_url }}" ]]; then
+            curl -L --fail --retry 5 \
+              "${{ inputs.bolt_profile_url }}" \
+              -o "$GITHUB_WORKSPACE/bolt.profile"
+
+            echo "BOLT profile downloaded for analysis"
+            echo "::warning::BOLT profile does not automatically modify ARM64 Image"
+          else
+            echo "No BOLT profile supplied"
+          fi
 
       # --------------------------------------------------
       # 13. Checkout AnyKernel3
@@ -591,7 +518,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 14. Install Your AnyKernel3 Script
+      # 14. Configure AnyKernel3
       # --------------------------------------------------
       - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
@@ -599,15 +526,13 @@ jobs:
           set -euo pipefail
 
           AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
-
           cp "$GITHUB_WORKSPACE/Image" "$AK3_DIR/Image"
-
           cd "$AK3_DIR"
 
           cat > anykernel.sh <<'AK3EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Wowo-Quantum Android 12 GKI 5.10 | KernelSU-Next + SUSFS + BORE
+          kernel.string=Wowo-Quantum Android 12 GKI 5.10 | KernelSU-Next + SUSFS
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -633,7 +558,8 @@ jobs:
           ui_print ' ';
           ui_print '  -----------------------------------------------';
           ui_print '     QUANTUM wowoLTS | ANDROID 12 | GKI 5.10';
-          ui_print '     KernelSU-Next + SUSFS + BORE';
+          ui_print '     KernelSU-Next + SUSFS';
+          ui_print '     ThinLTO + O2';
           ui_print '  -----------------------------------------------';
           ui_print ' ';
 
@@ -646,7 +572,6 @@ jobs:
           ui_print ' ';
           AK3EOF
 
-          echo "===== ANYKERNEL3 SCRIPT ====="
           cat anykernel.sh
 
       # --------------------------------------------------
@@ -656,28 +581,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           cd "$GITHUB_WORKSPACE/AnyKernel3"
 
-          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-BORE.zip"
+          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip"
 
           zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
             -x '.git/*' \
             -x '*.md'
 
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
-
-          echo "===== ZIP PACKAGE ====="
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
       # --------------------------------------------------
-      # 16. Upload AnyKernel3 ZIP
+      # 16. Upload ZIP
       # --------------------------------------------------
       - name: Upload Wowo-Quantum Universal ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-BORE
-          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS-BORE.zip
+          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS
+          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip
           if-no-files-found: error
           compression-level: 0
 
