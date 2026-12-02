@@ -1,65 +1,24 @@
-name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next + SUSFS)
+name: Wowo-Quantum - Android 12 GKI 5.10.272 (KSU-Next / SukiSU Nova + SUSFS)
 
 on:
   workflow_dispatch:
     inputs:
+      root_variant:
+        description: "Root solution"
+        type: choice
+        default: "ksun"
+        options:
+          - ksun
+          - sukisu-nova
+      sukisu_nova_ref:
+        description: "SukiSU Nova branch/tag/commit (dipakai kalau root_variant = sukisu-nova)"
+        default: "builtin"
       ksun_branch:
         description: "KernelSU-Next branch"
-        required: true
-        type: string
         default: "dev-susfs"
-
       susfs_branch:
         description: "SUSFS branch (simonpunk/susfs4ksu)"
-        required: true
-        type: string
         default: "gki-android12-5.10"
-
-      little_mhz:
-        description: "Little CPU frequency (MHz)"
-        required: true
-        type: choice
-        default: "2000"
-        options:
-          - "500"
-          - "600"
-          - "700"
-          - "800"
-          - "900"
-          - "1000"
-          - "1100"
-          - "1200"
-          - "1300"
-          - "1400"
-          - "1500"
-          - "1600"
-          - "1700"
-          - "1800"
-          - "1900"
-          - "2000"
-
-      big_mhz:
-        description: "Big CPU frequency (MHz)"
-        required: true
-        type: choice
-        default: "2300"
-        options:
-          - "725"
-          - "800"
-          - "900"
-          - "1000"
-          - "1100"
-          - "1200"
-          - "1300"
-          - "1400"
-          - "1500"
-          - "1600"
-          - "1700"
-          - "1800"
-          - "1900"
-          - "2000"
-          - "2100"
-          - "2300"
 
 permissions:
   contents: read
@@ -75,14 +34,18 @@ jobs:
       KERNEL_BRANCH: main
       KERNEL_VERSION: "5.10.272"
 
-      LITTLE_MHZ: ${{ inputs.little_mhz }}
-      BIG_MHZ: ${{ inputs.big_mhz }}
-
       CLANG_VERSION: clang-r416183b
       CLANG_BRANCH: android12-release
 
+      ROOT_VARIANT: ${{ inputs.root_variant }}
+
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
+
+      # SukiSU Nova: repo resmi di-host sendiri (self-hosted Forgejo/Gitea).
+      # Salinan GitHub (SukiSU-Nova/SukiSU-Nova) tertinggal jauh, jangan dipakai.
+      SUKI_NOVA_REPO: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+      SUKI_NOVA_REF: ${{ inputs.sukisu_nova_ref }}
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
       SUSFS_BRANCH: ${{ inputs.susfs_branch }}
 
@@ -151,9 +114,9 @@ jobs:
           echo "$KERNEL_DIR"
 
       # --------------------------------------------------
-      # 3. Verify Kernel Version + CPU MHz Inputs
+      # 3. Verify Kernel Version
       # --------------------------------------------------
-      - name: Verify Kernel Version and CPU MHz
+      - name: Verify Kernel Version
         shell: bash
         run: |
           set -euo pipefail
@@ -175,32 +138,6 @@ jobs:
           fi
 
           echo "Kernel version verified."
-
-          # Validate Little CPU MHz input
-          LITTLE="${LITTLE_MHZ:?Little MHz input missing}"
-
-          if ! [[ "$LITTLE" =~ ^[0-9]+$ ]] ||
-             (( LITTLE < 500 || LITTLE > 2000 )); then
-            echo "::error::Little CPU MHz must be between 500 and 2000"
-            exit 1
-          fi
-
-          # Validate Big CPU MHz input
-          BIG="${BIG_MHZ:?Big MHz input missing}"
-
-          if ! [[ "$BIG" =~ ^[0-9]+$ ]] ||
-             (( BIG < 725 || BIG > 2200 )); then
-            echo "::error::Big CPU MHz must be between 725 and 2200"
-            exit 1
-          fi
-
-          echo "Selected Little CPU: ${LITTLE} MHz"
-          echo "Selected Big CPU: ${BIG} MHz"
-
-          {
-            echo "LITTLE_MHZ=$LITTLE"
-            echo "BIG_MHZ=$BIG"
-          } >> "$GITHUB_ENV"
 
       # --------------------------------------------------
       # 4. Install Dependencies
@@ -311,15 +248,48 @@ jobs:
           clang --version
 
       # --------------------------------------------------
-      # 8. Integrate KernelSU-Next
+      # 8a. Select Root Variant
+      # --------------------------------------------------
+      - name: Select Root Variant
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$ROOT_VARIANT" in
+            ksun)
+              ROOT_LABEL="KernelSU-Next + SUSFS"
+              ROOT_TAG="KSUN-SUSFS"
+              ;;
+            sukisu-nova)
+              ROOT_LABEL="SukiSU Nova + SUSFS"
+              ROOT_TAG="SukiNova-SUSFS"
+              ;;
+            *)
+              echo "::error::root_variant tidak dikenal: $ROOT_VARIANT"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "ROOT_LABEL=$ROOT_LABEL"
+            echo "ROOT_TAG=$ROOT_TAG"
+          } >> "$GITHUB_ENV"
+
+          echo "Root variant : $ROOT_VARIANT"
+          echo "Label        : $ROOT_LABEL"
+
+      # --------------------------------------------------
+      # 8b. Integrate KernelSU-Next (latest)
       # --------------------------------------------------
       - name: Integrate KernelSU-Next
+        if: env.ROOT_VARIANT == 'ksun'
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$KERNEL_DIR"
 
+          # Full clone (tanpa --depth) supaya KSU_VERSION kehitung bener
           git clone --branch "$KSUN_BRANCH" "$KSUN_REPO" KernelSU-Next
 
           echo "===== KernelSU-Next ====="
@@ -332,6 +302,8 @@ jobs:
             exit 1
           fi
 
+          # Sama seperti setup.sh resmi: symlink + Makefile + Kconfig
+          rm -rf drivers/kernelsu
           ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
 
           if ! grep -q 'kernelsu' drivers/Makefile; then
@@ -349,7 +321,81 @@ jobs:
           grep -n 'kernelsu' drivers/Kconfig
 
       # --------------------------------------------------
-      # 9. Apply SUSFS kernel patch
+      # 8c. Integrate SukiSU Nova (latest builtin)
+      # --------------------------------------------------
+      - name: Integrate SukiSU Nova
+        if: env.ROOT_VARIANT == 'sukisu-nova'
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          # Full clone (tanpa --depth): Kbuild SukiSU menghitung versi dari
+          # git dan akan `git fetch --unshallow` kalau clone-nya dangkal.
+          # Tidak ada fallback ke salinan GitHub (tertinggal jauh), jadi
+          # kalau server tidak terjangkau build sengaja gagal.
+          rm -rf SukiSU-Nova
+
+          OK=0
+          for TRY in 1 2 3; do
+            if git clone --no-checkout "$SUKI_NOVA_REPO" SukiSU-Nova; then
+              OK=1
+              break
+            fi
+            echo "::warning::git clone SukiSU Nova gagal (percobaan $TRY/3)"
+            rm -rf SukiSU-Nova
+            sleep 10
+          done
+
+          if [[ "$OK" -ne 1 ]]; then
+            echo "::error::Tidak bisa clone SukiSU Nova dari $SUKI_NOVA_REPO"
+            exit 1
+          fi
+
+          # Bisa branch, tag, atau commit
+          git -C SukiSU-Nova checkout "$SUKI_NOVA_REF"
+
+          echo "===== SukiSU Nova ====="
+          echo "Repo   : $SUKI_NOVA_REPO"
+          echo "Ref    : $SUKI_NOVA_REF"
+          echo "Commit : $(git -C SukiSU-Nova rev-parse HEAD)"
+          echo "Tag    : $(git -C SukiSU-Nova describe --tags --always)"
+
+          if [[ ! -f SukiSU-Nova/kernel/Kconfig ]]; then
+            echo "::error::SukiSU-Nova/kernel/Kconfig not found"
+            exit 1
+          fi
+
+          # Sama seperti setup.sh: symlink + Makefile + Kconfig
+          rm -rf drivers/kernelsu
+          ln -sfn ../SukiSU-Nova/kernel drivers/kernelsu
+
+          if ! grep -q 'kernelsu' drivers/Makefile; then
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          fi
+
+          if ! grep -q 'kernelsu' drivers/Kconfig; then
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' \
+              drivers/Kconfig
+          fi
+
+          if [[ ! -f drivers/kernelsu/Kconfig ]]; then
+            echo "::error::drivers/kernelsu symlink tidak valid"
+            exit 1
+          fi
+
+          echo "===== drivers/Makefile (tail) ====="
+          tail -3 drivers/Makefile
+          echo "===== drivers/Kconfig (kernelsu) ====="
+          grep -n 'kernelsu' drivers/Kconfig
+          echo "===== SukiSU Nova Kconfig (KSU*) ====="
+          grep -n '^config KSU\|^config KPM' drivers/kernelsu/Kconfig || true
+
+      # --------------------------------------------------
+      # 9. Apply SUSFS kernel patch (latest)
       # --------------------------------------------------
       - name: Apply SUSFS
         shell: bash
@@ -368,9 +414,11 @@ jobs:
           echo "Branch : $SUSFS_BRANCH"
           echo "Commit : $(git -C "$SUSFS_DIR" rev-parse HEAD)"
 
+          # File baru SUSFS (fs/ dan include/linux/)
           cp -rv "$SUSFS_DIR"/kernel_patches/fs/. fs/
           cp -rv "$SUSFS_DIR"/kernel_patches/include/linux/. include/linux/
 
+          # Patch utama ke kernel source
           PATCH_FILE="$(ls "$SUSFS_DIR"/kernel_patches/50_add_susfs_in_*.patch \
             | head -n1)"
 
@@ -389,6 +437,9 @@ jobs:
 
           echo "SUSFS patch applied."
 
+          # Fallback: susfs.c memanggil SUSFS_LOGI_RL tapi makronya tidak
+          # terdefinisi di kombinasi susfs.c/susfs.h ini. #ifndef membuat
+          # aman kalau ternyata sudah ada.
           if grep -q 'SUSFS_LOGI_RL' fs/susfs.c; then
             cat > "$RUNNER_TEMP/logi_rl.h" <<'LOGEOF'
           #pragma clang diagnostic ignored "-Wmacro-redefined"
@@ -425,6 +476,7 @@ jobs:
 
           CONFIG_FILE="out/.config"
 
+          # Performance optimization
           if grep -q '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
@@ -437,8 +489,10 @@ jobs:
               -d CC_OPTIMIZE_FOR_SIZE
           fi
 
+          # ThinLTO optimization
           if grep -Rqs '^config LTO_CLANG_THIN' \
             arch/Kconfig init/Kconfig; then
+
             ./scripts/config --file "$CONFIG_FILE" \
               -e LTO_CLANG \
               -e LTO_CLANG_THIN \
@@ -450,6 +504,7 @@ jobs:
             echo "::warning::ThinLTO option not found"
           fi
 
+          # Keep kernel stack protection
           if grep -Rqs '^config STACKPROTECTOR' \
             arch/Kconfig security/Kconfig; then
             ./scripts/config --file "$CONFIG_FILE" \
@@ -462,6 +517,9 @@ jobs:
               -e STACKPROTECTOR_STRONG
           fi
 
+          # ---- KernelSU (Next / SukiSU Nova) + SUSFS ----
+          # Opsi yang tidak ada di versi SUSFS ini akan dibuang
+          # otomatis oleh olddefconfig.
           ./scripts/config --file "$CONFIG_FILE" \
             -e KPROBES \
             -e HAVE_KPROBES \
@@ -479,6 +537,7 @@ jobs:
             -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             -e KSU_SUSFS_ENABLE_LOG
 
+          # Apply final Kconfig dependencies
           make $MAKE_FLAGS olddefconfig
 
           echo "===== FINAL CONFIG ====="
@@ -497,9 +556,10 @@ jobs:
             exit 1
           fi
 
+          # SUSFS_LOGI_RL hanya didefinisikan kalau log aktif
           if grep -q 'SUSFS_LOGI_RL' fs/susfs.c &&
              ! grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y$' "$CONFIG_FILE"; then
-            echo "::error::KSU_SUSFS_ENABLE_LOG harus aktif"
+            echo "::error::KSU_SUSFS_ENABLE_LOG harus aktif (susfs.c pakai SUSFS_LOGI_RL)"
             exit 1
           fi
 
@@ -508,10 +568,6 @@ jobs:
           else
             echo "::warning::ThinLTO disabled by Kconfig"
           fi
-
-          echo "===== CPU MHz INPUTS ====="
-          echo "Little CPU input: ${LITTLE_MHZ} MHz"
-          echo "Big CPU input: ${BIG_MHZ} MHz"
 
       # --------------------------------------------------
       # 11. Build Kernel
@@ -527,8 +583,7 @@ jobs:
           echo "Kernel: $KERNEL_VERSION"
           echo "Compiler: $CLANG_VERSION"
           echo "Localversion: $LOCALVERSION"
-          echo "Little CPU MHz input: $LITTLE_MHZ"
-          echo "Big CPU MHz input: $BIG_MHZ"
+          echo "Root: $ROOT_LABEL"
           echo "Build jobs: $(nproc)"
 
           LOG="$GITHUB_WORKSPACE/build.log"
@@ -547,9 +602,12 @@ jobs:
               "$LOG" || true
             echo "::endgroup::"
 
+            # Error pertama jadi annotation merah (kelihatan tanpa buka group)
             grep -m5 -E 'error:|undefined (symbol|reference)' "$LOG" \
               | while IFS= read -r L; do echo "::error::${L:0:300}"; done || true
 
+            # Ulang single-job: make lanjut dari target yang gagal,
+            # jadi cepat dan error aslinya muncul di paling bawah.
             echo "::group::Retry -j1 (error asli)"
             set +e
             make -j1 $MAKE_FLAGS Image modules 2>&1 \
@@ -600,7 +658,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 14. Configure Wowo-Quantum AnyKernel3
+      # 14. Install Your AnyKernel3 Script
       # --------------------------------------------------
       - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
@@ -616,7 +674,7 @@ jobs:
           cat > anykernel.sh <<'AK3EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Wowo-Quantum Android 12 GKI 5.10 | KernelSU-Next + SUSFS
+          kernel.string=Wowo-Quantum Android 12 GKI 5.10 | __ROOT_LABEL__
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -642,7 +700,7 @@ jobs:
           ui_print ' ';
           ui_print '  -----------------------------------------------';
           ui_print '     QUANTUM wowoLTS | ANDROID 12 | GKI 5.10';
-          ui_print '     KernelSU-Next + SUSFS';
+          ui_print '     __ROOT_LABEL__';
           ui_print '  -----------------------------------------------';
           ui_print ' ';
 
@@ -654,6 +712,8 @@ jobs:
           ui_print '       KERNEL FLASH SUCCESSFUL';
           ui_print ' ';
           AK3EOF
+
+          sed -i "s/__ROOT_LABEL__/$ROOT_LABEL/g" anykernel.sh
 
           echo "===== ANYKERNEL3 SCRIPT ====="
           cat anykernel.sh
@@ -668,12 +728,14 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/AnyKernel3"
 
-          ZIP_NAME="Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip"
+          ZIP_BASE="Wowo-Quantum-Universal-Android12-GKI-5.10.272-$ROOT_TAG"
+          ZIP_NAME="$ZIP_BASE.zip"
 
           zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
             -x '.git/*' \
             -x '*.md'
 
+          echo "ZIP_BASE=$ZIP_BASE" >> "$GITHUB_ENV"
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
           echo "===== ZIP PACKAGE ====="
@@ -685,8 +747,8 @@ jobs:
       - name: Upload Wowo-Quantum Universal ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS
-          path: Wowo-Quantum-Universal-Android12-GKI-5.10.272-KSUN-SUSFS.zip
+          name: ${{ env.ZIP_BASE }}
+          path: ${{ env.ZIP_NAME }}
           if-no-files-found: error
           compression-level: 0
 
@@ -696,7 +758,7 @@ jobs:
       - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Kernel-Image-5.10.272
+          name: Wowo-Quantum-Kernel-Image-5.10.272-${{ env.ROOT_TAG }}
           path: Image
           if-no-files-found: error
           compression-level: 0
@@ -707,7 +769,7 @@ jobs:
       - name: Upload Kernel Config
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Kernel-Config
+          name: Wowo-Quantum-Kernel-Config-${{ env.ROOT_TAG }}
           path: kernel.config
           if-no-files-found: error
 
@@ -718,7 +780,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Build-Log
+          name: Wowo-Quantum-Build-Log-${{ env.ROOT_TAG }}
           path: build.log
           if-no-files-found: ignore
           compression-level: 0
