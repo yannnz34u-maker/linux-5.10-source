@@ -473,10 +473,7 @@ jobs:
 
           CONFIG_FILE="out/.config"
 
-          # ------------------------------------------------
           # Build Kconfig symbol index
-          # ------------------------------------------------
-
           find -L . \
             -type f \
             \( -name Kconfig -o -name 'Kconfig.*' \) \
@@ -488,10 +485,7 @@ jobs:
             awk '{print $2}' |
             sort -u > "$RUNNER_TEMP/kconfig-symbols.txt"
 
-          # ------------------------------------------------
           # Safe configuration helper
-          # ------------------------------------------------
-
           set_config() {
             local symbol="$1"
             local value="$2"
@@ -509,17 +503,11 @@ jobs:
             fi
           }
 
-          # ------------------------------------------------
           # Performance optimization
-          # ------------------------------------------------
-
           set_config CC_OPTIMIZE_FOR_PERFORMANCE y
           set_config CC_OPTIMIZE_FOR_SIZE n
 
-          # ------------------------------------------------
           # ThinLTO
-          # ------------------------------------------------
-
           if grep -Fxq LTO_CLANG_THIN \
             "$RUNNER_TEMP/kconfig-symbols.txt"; then
 
@@ -532,30 +520,14 @@ jobs:
             echo "::warning::ThinLTO unavailable in this kernel source"
           fi
 
-          # ------------------------------------------------
           # Stack Protection
-          # ------------------------------------------------
-
           set_config STACKPROTECTOR y
           set_config STACKPROTECTOR_STRONG y
 
-          # ------------------------------------------------
-          # KernelSU Hooks
-          # ------------------------------------------------
-
+          # KernelSU
           set_config KSU y
-          set_config KSU_MANUAL_HOOK y
-          set_config KSU_KPROBES_HOOK n
-          set_config KSU_DEBUG n
-          set_config KSU_MULTI_MANAGER_SUPPORT n
-          set_config KSU_ALLOWLIST_WORKAROUND n
-          set_config KSU_CMDLINE n
-          set_config KSU_LSM_SECURITY_HOOKS y
 
-          # ------------------------------------------------
           # KernelSU SUSFS
-          # ------------------------------------------------
-
           set_config KPROBES y
           set_config HAVE_KPROBES y
           set_config KPROBE_EVENTS y
@@ -576,52 +548,16 @@ jobs:
           set_config KSU_SUSFS_OPEN_REDIRECT y
           set_config KSU_SUSFS_SUS_SU n
 
-          # ------------------------------------------------
-          # MediaTek Power Management
-          # ------------------------------------------------
-
-          set_config MTK_CPU_FREQ y
-          set_config MTK_CPU_DVFS y
-          set_config MTK_SUSPEND y
-          set_config MTK_VCORE_DVFS y
-          set_config MTK_IDLE_BALANCE y
-          set_config MTK_SCHED_DVFS y
-
-          # ------------------------------------------------
-          # Memory Management
-          # ------------------------------------------------
-
-          set_config ZRAM y
-          set_config ZRAM_WRITEBACK y
-          set_config KCOMPRESSD y
-          set_config ZSWAP y
-          set_config ZSMALLOC y
-          set_config SCHED_TUNE y
-
-          # ------------------------------------------------
-          # Scheduler / Sync
-          # ------------------------------------------------
-
-          set_config PREEMPT_VOLUNTARY n
-          set_config PREEMPT_NONE n
-          set_config NTSYNC y
-
-          # ------------------------------------------------
           # Final dependency resolution
-          # ------------------------------------------------
-
           make $MAKE_FLAGS olddefconfig
 
-          # ------------------------------------------------
           # Final configuration report
-          # ------------------------------------------------
-
           echo "======================================"
           echo "       Wowo-Quantum FINAL CONFIG"
           echo "======================================"
 
           grep -E \
-            'CONFIG_(CC_OPTIMIZE_FOR_|LTO_|STACKPROTECTOR|LOCALVERSION=|KSU|KPROBES|MTK_|ZRAM|ZSWAP|ZSMALLOC|KCOMPRESSD|SCHED_TUNE|PREEMPT|NTSYNC)' \
+            'CONFIG_(CC_OPTIMIZE_FOR_|LTO_|STACKPROTECTOR|LOCALVERSION=|KSU|KPROBES)' \
             "$CONFIG_FILE" || true
 
           # Required KernelSU validation
